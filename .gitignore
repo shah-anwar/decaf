@@ -1,0 +1,53 @@
+# Local working directories and scratch files
+docs/
+research/
+notes/
+prompts/
+scratch/
+tmp/
+*.log
+*.bak
+*.orig
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# Tool and test caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Lean 4 / Lake build artefacts
+lean/.lake/
+.lake/
+*.olean
+*.ilean
+*.trace
+
+# AI / editor / OS working files
+.claude/
+.codex/
+.gemini/
+.cursor/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~

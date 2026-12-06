@@ -1,0 +1,6 @@
+name = "decaf"
+version = "0.1.0"
+defaultTargets = ["Decaf"]
+
+[[lean_lib]]
+name = "Decaf"
