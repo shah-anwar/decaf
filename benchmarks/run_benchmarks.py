@@ -29,13 +29,13 @@ import statistics
 import sys
 import time
 import tracemalloc
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from itertools import combinations, permutations
 from math import prod
 from pathlib import Path
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from clinical_scenarios import all_clinical_scenario_histories, all_clinical_scenarios
 
@@ -45,12 +45,15 @@ from decaf import (
     DungAF,
     Gate,
     HubTemplate,
+    IncrementalEvaluator,
     Label,
+    MoveEvent,
     add_dependency,
     add_gate,
     add_option,
     add_reply,
     add_rival,
+    apply_move,
     compute_fork_set,
     compute_min_conditioning_set,
     evaluate,
@@ -440,6 +443,481 @@ def evaluate_sat_split(
 def evaluate_sat(framework: DeCAF, *, target: str | None = None) -> dict[str, Label]:
     _, _, labels = evaluate_sat_split(framework, target=target)
     return labels
+
+
+# ---------------------------------------------------------------------------
+# Persistent activation-literal Incremental SAT baseline (CaDiCaL195)
+# ---------------------------------------------------------------------------
+
+
+class _TrackedHub:
+    __slots__ = ("id", "options", "exhaustiveness", "beta")
+
+    def __init__(
+        self,
+        hub_id: str,
+        options: list[str],
+        exhaustiveness: str | None,
+        beta: dict[str, bool] | None,
+    ) -> None:
+        self.id = hub_id
+        self.options = options
+        self.exhaustiveness = exhaustiveness
+        self.beta = beta
+
+
+class IncrementalDeCAFSAT:
+    """Persistent incremental CDCL SAT baseline (CaDiCaL195 + activation literals).
+
+    Keeps one CaDiCaL195 solver alive across the entire append-only move stream.
+    Each argument, hub, and gate owns an activation literal guarding its defining
+    Tseitin clauses. When a move modifies an entity, its old activation literal is
+    permanently falsified (allowing CaDiCaL to garbage-collect stale clauses), a
+    fresh activation literal is allocated, and only the modified entity's clauses
+    are emitted — preserving all untouched clauses and learned conflict clauses.
+    Supports both affected-cone all-argument queries and single-target queries.
+    """
+
+    def __init__(self) -> None:
+        if Cadical195 is None:
+            raise RuntimeError(
+                "python-sat is not installed (install with `pip install -e '.[bench]'`)"
+            )
+        self._solver = Cadical195()
+        self._next_var = 1
+        # Active activation literals stored in a flat buffer whose last slot is
+        # reserved for the query assumption literal (+v or -v).
+        self._assump_buf: list[int] = [0]
+        self._active_pos: dict[int, int] = {}
+
+        self.arg_var: dict[str, int] = {}
+        self._arg_act: dict[str, int] = {}
+        self._strict_in: dict[str, list[str]] = {}
+        self._mutual_in: dict[str, list[str]] = {}
+        self._gate_rel: dict[str, list[str]] = {}
+        self._emit_rel: dict[str, list[str]] = {}
+        self._orient: dict[tuple[str, str], int] = {}
+
+        self._hubs: dict[str, _TrackedHub] = {}
+        self._choose: dict[tuple[str, str | None], int] = {}
+        self._emit_var: dict[str, int] = {}
+        self._hub_act: dict[str, int] = {}
+
+        self._gates: dict[str, Gate] = {}
+        self._gate_val: dict[str, int] = {}
+        self._gate_act: dict[str, int] = {}
+
+        # Forward reachability indices for exact affected-cone query pruning.
+        self._arg_out: dict[str, list[str]] = {}
+        self._arg_to_hub: dict[str, str] = {}
+        self._hub_emit_targets: dict[str, list[str]] = {}
+        self._hub_gates: dict[str, set[str]] = {}
+
+        self.labels: dict[str, Label] = {}
+
+    def close(self) -> None:
+        self._solver.delete()
+
+    def __enter__(self) -> IncrementalDeCAFSAT:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _var(self) -> int:
+        v = self._next_var
+        self._next_var += 1
+        return v
+
+    def _alloc_act(self) -> int:
+        act = self._var()
+        pos = len(self._assump_buf) - 1
+        self._assump_buf[pos] = act
+        self._assump_buf.append(0)
+        self._active_pos[act] = pos
+        return act
+
+    def _deactivate(self, old_act: int) -> None:
+        self._solver.add_clause([-old_act])
+        pos = self._active_pos.pop(old_act)
+        last_act_pos = len(self._assump_buf) - 2
+        if pos != last_act_pos:
+            moved = self._assump_buf[last_act_pos]
+            self._assump_buf[pos] = moved
+            self._active_pos[moved] = pos
+        self._assump_buf.pop(last_act_pos)
+
+    def _add_clause(self, act: int, lits: list[int]) -> None:
+        self._solver.add_clause([-act, *lits])
+
+    def _add_and(self, act: int, lits: list[int]) -> int:
+        v = self._var()
+        if not lits:
+            self._add_clause(act, [v])
+            return v
+        for lit in lits:
+            self._add_clause(act, [-v, lit])
+        self._add_clause(act, [v, *(-lit for lit in lits)])
+        return v
+
+    def _add_or(self, act: int, lits: list[int]) -> int:
+        v = self._var()
+        if not lits:
+            self._add_clause(act, [-v])
+            return v
+        for lit in lits:
+            self._add_clause(act, [v, -lit])
+        self._add_clause(act, [-v, *lits])
+        return v
+
+    def _bind_and(self, act: int, target: int, lits: list[int]) -> None:
+        if not lits:
+            self._add_clause(act, [target])
+            return
+        for lit in lits:
+            self._add_clause(act, [-target, lit])
+        self._add_clause(act, [target, *(-lit for lit in lits)])
+
+    def _bind_or(self, act: int, target: int, lits: list[int]) -> None:
+        if not lits:
+            self._add_clause(act, [-target])
+            return
+        for lit in lits:
+            self._add_clause(act, [target, -lit])
+        self._add_clause(act, [-target, *lits])
+
+    def _ensure_arg(self, arg_id: str) -> None:
+        if arg_id in self.arg_var:
+            return
+        self.arg_var[arg_id] = self._var()
+        self._strict_in[arg_id] = []
+        self._mutual_in[arg_id] = []
+        self._gate_rel[arg_id] = []
+        self._emit_rel[arg_id] = []
+        self._arg_out[arg_id] = []
+
+    def _rebind_arg(self, arg_id: str) -> None:
+        old = self._arg_act.get(arg_id)
+        if old is not None:
+            self._deactivate(old)
+        act = self._alloc_act()
+        self._arg_act[arg_id] = act
+
+        conj: list[int] = []
+        for b in self._strict_in[arg_id]:
+            conj.append(-self.arg_var[b])
+        for b in self._mutual_in[arg_id]:
+            lo, hi = (b, arg_id) if b < arg_id else (arg_id, b)
+            ov = self._orient[(lo, hi)]
+            active_dir = ov if b == lo else -ov
+            defeated = self._add_and(act, [active_dir, self.arg_var[b]])
+            conj.append(-defeated)
+        for g in self._gate_rel[arg_id]:
+            conj.append(self.arg_var[g])
+        for h in self._emit_rel[arg_id]:
+            conj.append(self._emit_var[h])
+        if arg_id in self._gate_val:
+            conj.append(self._gate_val[arg_id])
+        self._bind_and(act, self.arg_var[arg_id], conj)
+
+    def _rebind_hub(self, hub_id: str) -> None:
+        old = self._hub_act.get(hub_id)
+        if old is not None:
+            self._deactivate(old)
+        act = self._alloc_act()
+        self._hub_act[hub_id] = act
+        hub = self._hubs[hub_id]
+
+        c_vars: list[int] = []
+        for opt in hub.options:
+            cv = self._choose[(hub_id, opt)]
+            c_vars.append(cv)
+            self._add_clause(act, [-cv, self.arg_var[opt]])
+        c_none = self._choose[(hub_id, None)]
+        c_vars.append(c_none)
+        self._add_clause(act, c_vars)
+        for u, v in combinations(c_vars, 2):
+            self._add_clause(act, [-u, -v])
+        any_in = self._add_or(act, [self.arg_var[opt] for opt in hub.options])
+        if hub.exhaustiveness is None:
+            self._add_clause(act, [-c_none, -any_in])
+        else:
+            self._add_clause(act, [-c_none, -self.arg_var[hub.exhaustiveness], -any_in])
+        if hub.beta is not None:
+            ev = self._emit_var[hub_id]
+            pos = [self._choose[(hub_id, opt)] for opt in hub.options if hub.beta[opt]]
+            self._bind_or(act, ev, pos)
+
+    def _rebind_gate(self, gate_id: str) -> None:
+        old = self._gate_act.get(gate_id)
+        if old is not None:
+            self._deactivate(old)
+        act = self._alloc_act()
+        self._gate_act[gate_id] = act
+        gate = self._gates[gate_id]
+        gv = self._gate_val[gate_id]
+
+        if isinstance(gate.template, DependencyTemplate):
+            dep_lits = [self._emit_var[h] for h in gate.dependencies]
+            if gate.template is DependencyTemplate.DEP_ALL:
+                self._bind_and(act, gv, dep_lits)
+            elif gate.template is DependencyTemplate.DEP_ANY:
+                self._bind_or(act, gv, dep_lits)
+            elif gate.template is DependencyTemplate.DEP_NONE:
+                any_d = self._add_or(act, dep_lits)
+                self._add_clause(act, [-gv, -any_d])
+                self._add_clause(act, [gv, any_d])
+            elif gate.template is DependencyTemplate.AT_LEAST:
+                assert isinstance(gate.threshold, int)
+                t = gate.threshold
+                if t <= 0:
+                    self._add_clause(act, [gv])
+                elif t > len(dep_lits):
+                    self._add_clause(act, [-gv])
+                else:
+                    prev: list[int | None] = [None] * (t + 1)
+                    for x in dep_lits:
+                        curr: list[int | None] = [None] * (t + 1)
+                        for j in range(1, t + 1):
+                            if j == 1:
+                                curr[j] = (
+                                    x if prev[1] is None else self._add_or(act, [prev[1], x])
+                                )
+                            else:
+                                with_x = (
+                                    None
+                                    if prev[j - 1] is None
+                                    else self._add_and(act, [prev[j - 1], x])
+                                )
+                                if prev[j] is None and with_x is None:
+                                    curr[j] = None
+                                elif prev[j] is None:
+                                    curr[j] = with_x
+                                elif with_x is None:
+                                    curr[j] = prev[j]
+                                else:
+                                    curr[j] = self._add_or(act, [prev[j], with_x])
+                        prev = curr
+                    final_lit = prev[t]
+                    assert final_lit is not None
+                    self._add_clause(act, [-gv, final_lit])
+                    self._add_clause(act, [gv, -final_lit])
+            else:
+                raise ValueError(f"Incremental SAT does not support {gate.template}")
+        else:
+            assert gate.source_hub is not None
+            h_id = gate.source_hub
+            c_none = self._choose[(h_id, None)]
+            if gate.template is HubTemplate.PRESENCE:
+                self._add_clause(act, [-gv, -c_none])
+                self._add_clause(act, [gv, c_none])
+            elif gate.template is HubTemplate.ABSENCE:
+                self._add_clause(act, [-gv, c_none])
+                self._add_clause(act, [gv, -c_none])
+            else:
+                good: list[int] = []
+                for opt in self._hubs[h_id].options:
+                    c_opt = self._choose[(h_id, opt)]
+                    if opt not in gate.beta:
+                        uv = self._var()
+                        good.append(self._add_and(act, [c_opt, uv]))
+                    else:
+                        ann = gate.beta[opt]
+                        if ann is True:
+                            good.append(c_opt)
+                        elif ann is False:
+                            continue
+                        else:
+                            good.append(self._add_and(act, [c_opt, self._emit_var[ann]]))
+                if gate.template is HubTemplate.ALL:
+                    self._bind_or(act, gv, good)
+                elif gate.template is HubTemplate.ABSENCE_V:
+                    any_good = self._add_or(act, good)
+                    self._add_clause(act, [-gv, -any_good])
+                    self._add_clause(act, [gv, any_good])
+                else:
+                    raise ValueError(f"Incremental SAT does not support {gate.template}")
+
+    def _affected_args(self, seed_args: list[str], seed_hubs: list[str]) -> set[str]:
+        seen_args: set[str] = set(seed_args)
+        seen_hubs: set[str] = set(seed_hubs)
+        aq: deque[str] = deque(seed_args)
+        hq: deque[str] = deque(seed_hubs)
+        while aq or hq:
+            while aq:
+                a = aq.popleft()
+                for nxt in self._arg_out[a]:
+                    if nxt not in seen_args:
+                        seen_args.add(nxt)
+                        aq.append(nxt)
+                h = self._arg_to_hub.get(a)
+                if h is not None and h not in seen_hubs:
+                    seen_hubs.add(h)
+                    hq.append(h)
+            while hq:
+                h = hq.popleft()
+                for t in self._hub_emit_targets.get(h, ()):
+                    if t not in seen_args:
+                        seen_args.add(t)
+                        aq.append(t)
+                for g in self._hub_gates.get(h, ()):
+                    if g not in seen_args:
+                        seen_args.add(g)
+                        aq.append(g)
+        return seen_args
+
+    def _query_arg(self, arg_id: str) -> Label:
+        v = self.arg_var[arg_id]
+        self._assump_buf[-1] = v
+        can_in = self._solver.solve(assumptions=self._assump_buf)
+        self._assump_buf[-1] = -v
+        can_out = self._solver.solve(assumptions=self._assump_buf)
+        lbl = IN if can_in and not can_out else OUT if can_out and not can_in else UNDEC
+        self.labels[arg_id] = lbl
+        return lbl
+
+    def apply_move(
+        self,
+        event: MoveEvent,
+        *,
+        query_mode: Literal["affected", "target", "none"] = "affected",
+        target: str | None = None,
+    ) -> int:
+        """Apply one append-only move incrementally and return number of queried args."""
+        seed_args: list[str] = []
+        seed_hubs: list[str] = []
+        kind = event.kind
+
+        if kind == "reply":
+            arg_id = event.arg_id
+            self._ensure_arg(arg_id)
+            for src in event.reliances:
+                self._emit_rel[arg_id].append(src)
+                self._hub_emit_targets.setdefault(src, []).append(arg_id)
+            if event.target_id is not None:
+                tgt = event.target_id
+                if event.mutual:
+                    lo, hi = (arg_id, tgt) if arg_id < tgt else (tgt, arg_id)
+                    self._orient[(lo, hi)] = self._var()
+                    self._mutual_in[tgt].append(arg_id)
+                    self._mutual_in[arg_id].append(tgt)
+                    self._arg_out[arg_id].append(tgt)
+                    self._arg_out[tgt].append(arg_id)
+                else:
+                    self._strict_in[tgt].append(arg_id)
+                    self._arg_out[arg_id].append(tgt)
+                self._rebind_arg(arg_id)
+                self._rebind_arg(tgt)
+                seed_args.extend((arg_id, tgt))
+            else:
+                self._rebind_arg(arg_id)
+                seed_args.append(arg_id)
+
+        elif kind == "dependency":
+            assert event.hub_id is not None
+            h_id = event.hub_id
+            arg_id = event.arg_id
+            self._ensure_arg(arg_id)
+            self._rebind_arg(arg_id)
+            self._hubs[h_id] = _TrackedHub(h_id, [arg_id], None, {arg_id: True})
+            self._choose[(h_id, arg_id)] = self._var()
+            self._choose[(h_id, None)] = self._var()
+            self._emit_var[h_id] = self._var()
+            self._hub_emit_targets.setdefault(h_id, [])
+            self._hub_gates.setdefault(h_id, set())
+            self._arg_to_hub[arg_id] = h_id
+            self._rebind_hub(h_id)
+            seed_args.append(arg_id)
+            seed_hubs.append(h_id)
+
+        elif kind in ("rival", "option"):
+            assert event.hub_id is not None
+            h_id = event.hub_id
+            arg_id = event.arg_id
+            self._ensure_arg(arg_id)
+            self._rebind_arg(arg_id)
+            seed_args.append(arg_id)
+            exh = event.exhaustiveness_id
+            if exh is not None:
+                self._ensure_arg(exh)
+                self._rebind_arg(exh)
+                seed_args.append(exh)
+                self._arg_to_hub[exh] = h_id
+            if h_id not in self._hubs:
+                self._hubs[h_id] = _TrackedHub(h_id, [arg_id], exh, None)
+                self._choose[(h_id, None)] = self._var()
+                self._hub_emit_targets.setdefault(h_id, [])
+                self._hub_gates.setdefault(h_id, set())
+            else:
+                hub = self._hubs[h_id]
+                hub.options.append(arg_id)
+                if exh is not None:
+                    hub.exhaustiveness = exh
+                if kind == "rival":
+                    assert hub.beta is not None and event.beta_value is not None
+                    hub.beta[arg_id] = event.beta_value
+            self._choose[(h_id, arg_id)] = self._var()
+            self._arg_to_hub[arg_id] = h_id
+            self._rebind_hub(h_id)
+            for g_id in self._hub_gates.get(h_id, ()):
+                if self._gates[g_id].source_hub == h_id:
+                    self._rebind_gate(g_id)
+            seed_hubs.append(h_id)
+
+        elif kind == "gate":
+            assert event.spec is not None and event.target_id is not None
+            gate = event.spec
+            g_id = gate.id
+            tgt = event.target_id
+            self._ensure_arg(g_id)
+            self._gates[g_id] = gate
+            self._gate_val[g_id] = self._var()
+            self._rebind_gate(g_id)
+            if event.edge_kind == "attack":
+                self._strict_in[tgt].append(g_id)
+            else:
+                self._gate_rel[tgt].append(g_id)
+            self._arg_out[g_id].append(tgt)
+            if gate.source_hub is not None:
+                self._hub_gates.setdefault(gate.source_hub, set()).add(g_id)
+                for v in gate.beta.values():
+                    if isinstance(v, str):
+                        self._hub_gates.setdefault(v, set()).add(g_id)
+            else:
+                for h_id in gate.dependencies:
+                    self._hub_gates.setdefault(h_id, set()).add(g_id)
+            self._rebind_arg(g_id)
+            self._rebind_arg(tgt)
+            seed_args.extend((g_id, tgt))
+
+        elif kind == "annotate":
+            assert event.option_id is not None and event.annotation_value is not None
+            g_id = event.arg_id
+            old_g = self._gates[g_id]
+            new_beta = dict(old_g.beta)
+            new_beta[event.option_id] = event.annotation_value
+            self._gates[g_id] = Gate(
+                old_g.id, old_g.template, old_g.source_hub, new_beta, old_g.dependencies
+            )
+            if isinstance(event.annotation_value, str):
+                self._hub_gates.setdefault(event.annotation_value, set()).add(g_id)
+            self._rebind_gate(g_id)
+            seed_args.append(g_id)
+
+        else:
+            raise ValueError(f"unknown move kind: {kind!r}")
+
+        if query_mode == "none":
+            return 0
+        if query_mode == "target":
+            if target is not None and target in self.arg_var:
+                self._query_arg(target)
+                return 1
+            return 0
+        affected = self._affected_args(seed_args, seed_hubs)
+        for a in affected:
+            self._query_arg(a)
+        return len(affected)
 
 
 def clique_encode_boolean(framework: DeCAF) -> DungAF:
@@ -1353,6 +1831,400 @@ def bench_incremental_replay(reps: int) -> list[dict[str, object]]:
     return rows
 
 
+def _make_large_online_workload(
+    base_args: int, online_moves: int, seed: int
+) -> tuple[list[MoveEvent], list[MoveEvent], str]:
+    """Build a structured multi-pathway DeCAF of ~base_args arguments + online move stream.
+
+    Constructs 2 rival dependency hubs, 4 choice hubs (with 1 coupled diamond giving
+    |K_min| = 1..2), and multi-level reply trees (strict replies, mutual-rebut clusters,
+    and emitter reliances), followed by a mixed stream of `online_moves` append-only edits
+    (75% local replies/mutual rebuts, 15% hub-option challenges, 10% structural moves).
+    """
+    rng = random.Random(seed + base_args)
+    setup: list[MoveEvent] = [
+        MoveEvent("dependency", "d0", hub_id="D0", hub_type="fact"),
+        MoveEvent("rival", "d0_r", hub_id="D0", beta_value=False, exhaustiveness_id="eD0"),
+        MoveEvent("dependency", "d1", hub_id="D1", hub_type="fact"),
+        MoveEvent("rival", "d1_r", hub_id="D1", beta_value=False, exhaustiveness_id="eD1"),
+        MoveEvent("option", "h0_0", hub_id="H0", hub_type="action"),
+        MoveEvent("option", "h0_1", hub_id="H0", exhaustiveness_id="eH0"),
+        MoveEvent("option", "h1_0", hub_id="H1", hub_type="action"),
+        MoveEvent("option", "h1_1", hub_id="H1", exhaustiveness_id="eH1"),
+        MoveEvent("option", "h2_0", hub_id="H2", hub_type="action"),
+        MoveEvent("option", "h2_1", hub_id="H2", exhaustiveness_id="eH2"),
+        MoveEvent("option", "h3_0", hub_id="H3", hub_type="action"),
+        MoveEvent("option", "h3_1", hub_id="H3", exhaustiveness_id="eH3"),
+        MoveEvent("reply", "root_dec"),
+        MoveEvent("reply", "side_dec_a"),
+        MoveEvent("reply", "side_dec_b"),
+        MoveEvent(
+            "gate",
+            "g_h0_a",
+            target_id="root_dec",
+            edge_kind="attack",
+            spec=Gate("g_h0_a", HubTemplate.ALL, "H0", {"h0_0": True, "h0_1": False}),
+        ),
+        MoveEvent(
+            "gate",
+            "g_h0_b",
+            target_id="root_dec",
+            edge_kind="attack",
+            spec=Gate("g_h0_b", HubTemplate.ALL, "H0", {"h0_0": False, "h0_1": "D0"}),
+        ),
+        MoveEvent(
+            "gate",
+            "g_h1",
+            target_id="side_dec_a",
+            edge_kind="reliance",
+            spec=Gate("g_h1", HubTemplate.ALL, "H1", {"h1_0": True, "h1_1": "D1"}),
+        ),
+        MoveEvent(
+            "gate",
+            "g_h2",
+            target_id="side_dec_b",
+            edge_kind="attack",
+            spec=Gate("g_h2", HubTemplate.ALL, "H2", {"h2_0": True, "h2_1": False}),
+        ),
+        MoveEvent(
+            "gate",
+            "g_dep",
+            target_id="h3_0",
+            edge_kind="attack",
+            spec=Gate("g_dep", DependencyTemplate.DEP_ANY, dependencies=("D0", "D1")),
+        ),
+    ]
+    # Populate reply forest across the decision roots and side branches up to ~base_args.
+    reply_pool = ["root_dec", "side_dec_a", "side_dec_b", "h1_0", "h2_0", "h3_1"]
+    side_roots: list[str] = []
+    n_side_trees = max(6, base_args // 25)
+    for t in range(n_side_trees):
+        r = f"t{t}_root"
+        setup.append(MoveEvent("reply", r, reliances=("D0",) if t % 3 == 0 else ()))
+        side_roots.append(r)
+        reply_pool.append(r)
+
+    idx = 0
+    while len(setup) < base_args - 6:
+        parent = rng.choice(reply_pool)
+        arg = f"b_{idx}"
+        idx += 1
+        mutual = rng.random() < 0.22
+        rels = (rng.choice(("D0", "D1")),) if rng.random() < 0.08 else ()
+        setup.append(MoveEvent("reply", arg, target_id=parent, mutual=mutual, reliances=rels))
+        reply_pool.append(arg)
+
+    # Build online move stream of `online_moves` edits.
+    stream: list[MoveEvent] = []
+    hub_targets = ["d0", "d1", "h0_0", "h1_1", "h2_1", "h3_1"]
+    extra_opt_idx = 0
+    extra_gate_idx = 0
+    for step in range(online_moves):
+        roll = rng.random()
+        if roll < 0.75:
+            parent = rng.choice(reply_pool)
+            arg = f"m_{step}"
+            mutual = rng.random() < 0.25
+            stream.append(MoveEvent("reply", arg, target_id=parent, mutual=mutual))
+            reply_pool.append(arg)
+        elif roll < 0.90:
+            parent = rng.choice(hub_targets)
+            arg = f"mc_{step}"
+            mutual = rng.random() < 0.3
+            stream.append(MoveEvent("reply", arg, target_id=parent, mutual=mutual))
+        elif roll < 0.95:
+            opt = f"h3_opt_{extra_opt_idx}"
+            extra_opt_idx += 1
+            stream.append(MoveEvent("option", opt, hub_id="H3"))
+            hub_targets.append(opt)
+        else:
+            gid = f"gm_{extra_gate_idx}"
+            extra_gate_idx += 1
+            tgt = rng.choice(side_roots)
+            stream.append(
+                MoveEvent(
+                    "gate",
+                    gid,
+                    target_id=tgt,
+                    edge_kind="attack",
+                    spec=Gate(gid, HubTemplate.ALL, "H2", {"h2_0": True, "h2_1": False}),
+                )
+            )
+    return setup, stream, "root_dec"
+
+
+def _make_growing_diamond_stages(max_c: int = 8) -> list[tuple[int, list[MoveEvent], str]]:
+    """Build incremental move stages growing coupled unpruned diamonds c = 1..max_c."""
+    stages: list[tuple[int, list[MoveEvent], str]] = []
+    for i in range(max_c):
+        evs: list[MoveEvent] = [
+            MoveEvent("option", f"x{i}_0", hub_id=f"H{i}", hub_type="choice"),
+            MoveEvent("option", f"x{i}_1", hub_id=f"H{i}", exhaustiveness_id=f"e{i}"),
+            MoveEvent("reply", f"y{i}"),
+            MoveEvent(
+                "gate",
+                f"g{i}_0",
+                target_id=f"y{i}",
+                edge_kind="attack",
+                spec=Gate(f"g{i}_0", HubTemplate.ALL, f"H{i}", {f"x{i}_0": True, f"x{i}_1": False}),
+            ),
+            MoveEvent(
+                "gate",
+                f"g{i}_1",
+                target_id=f"y{i}",
+                edge_kind="attack",
+                spec=Gate(f"g{i}_1", HubTemplate.ALL, f"H{i}", {f"x{i}_0": False, f"x{i}_1": True}),
+            ),
+        ]
+        if i > 0:
+            evs.append(
+                MoveEvent(
+                    "gate",
+                    f"couple{i - 1}",
+                    target_id=f"y{i}",
+                    edge_kind="attack",
+                    spec=Gate(
+                        f"couple{i - 1}",
+                        HubTemplate.ALL,
+                        f"H{i - 1}",
+                        {f"x{i - 1}_0": True, f"x{i - 1}_1": False},
+                    ),
+                )
+            )
+        # Add 3 local replies on y{i} to reflect deliberation around each newly coupled diamond.
+        evs.extend(
+            (
+                MoveEvent("reply", f"r{i}_0", target_id=f"y{i}"),
+                MoveEvent("reply", f"r{i}_1", target_id=f"r{i}_0"),
+                MoveEvent("reply", f"r{i}_2", target_id=f"r{i}_1", mutual=True),
+            )
+        )
+        stages.append((i + 1, evs, f"y{i}"))
+    return stages
+
+
+def _time_stream_methods(
+    setup: list[MoveEvent],
+    stream: list[MoveEvent],
+    target: str,
+    reps: int,
+    *,
+    include_from_scratch_sat: bool = False,
+) -> dict[str, object]:
+    """Run 1 warm-up + `reps` timed replays of `stream` after `setup`, asserting 0 discrepancies."""
+    # Pre-build setup framework once (excluded from online stream timing).
+    fw0 = DeCAF()
+    for ev in setup:
+        fw0 = apply_move(fw0, ev)
+
+    # First verify 100% label agreement on every move in `stream` (also acts as warm-up).
+    inc_check = IncrementalEvaluator(fw0)
+    fw_check = fw0
+    has_wsum = any(
+        (ev.spec is not None and ev.spec.template is DependencyTemplate.WSUM)
+        for ev in (*setup, *stream)
+    )
+    sat_aff_check = None if has_wsum else IncrementalDeCAFSAT()
+    sat_tgt_check = None if has_wsum else IncrementalDeCAFSAT()
+    try:
+        if sat_aff_check is not None and sat_tgt_check is not None:
+            for ev in setup:
+                sat_aff_check.apply_move(ev, query_mode="none")
+                sat_tgt_check.apply_move(ev, query_mode="none")
+            # Populate initial label cache for affected-cone check.
+            for a in sat_aff_check.arg_var:
+                sat_aff_check._query_arg(a)
+        total_clusters = 0
+        total_macro = 0
+        kmin_recomps = 0
+        sat_queried_total = 0
+        for ev in stream:
+            fw_check = apply_move(fw_check, ev)
+            ref = evaluate_conditioned(fw_check)
+            upd = inc_check.apply_move(ev)
+            got = inc_check.result()
+            assert dict(got.labels) == dict(ref.labels)
+            total_clusters += upd.clusters_visited
+            total_macro += upd.macro_vertices_visited
+            kmin_recomps += int(upd.k_min_recomputed)
+            if sat_aff_check is not None and sat_tgt_check is not None:
+                sat_queried_total += sat_aff_check.apply_move(ev, query_mode="affected")
+                assert sat_aff_check.labels == dict(ref.labels)
+                sat_tgt_check.apply_move(ev, query_mode="target", target=target)
+                if target in ref.labels:
+                    assert sat_tgt_check.labels[target] is ref.labels[target]
+    finally:
+        if sat_aff_check is not None:
+            sat_aff_check.close()
+        if sat_tgt_check is not None:
+            sat_tgt_check.close()
+
+    # Measure `reps` timed replays.
+    inc_cum: list[float] = []
+    inc_meds: list[float] = []
+    fs_cum: list[float] = []
+    fs_meds: list[float] = []
+    fs_sat_cum: list[float] = []
+    fs_sat_meds: list[float] = []
+    sat_aff_cum: list[float] = []
+    sat_aff_meds: list[float] = []
+    sat_tgt_cum: list[float] = []
+    sat_tgt_meds: list[float] = []
+
+    for _ in range(reps):
+        # 1. Incremental DeCAF
+        inc_ev = IncrementalEvaluator(fw0)
+        step_ms: list[float] = []
+        for ev in stream:
+            t0 = time.perf_counter()
+            inc_ev.apply_move(ev)
+            step_ms.append((time.perf_counter() - t0) * 1000.0)
+        inc_cum.append(sum(step_ms))
+        inc_meds.append(statistics.median(step_ms))
+
+        # 2. From-scratch DeCAF (stateless apply_move + evaluate_conditioned)
+        fw_cur = fw0
+        step_ms = []
+        for ev in stream:
+            t0 = time.perf_counter()
+            fw_cur = apply_move(fw_cur, ev)
+            evaluate_conditioned(fw_cur)
+            step_ms.append((time.perf_counter() - t0) * 1000.0)
+        fs_cum.append(sum(step_ms))
+        fs_meds.append(statistics.median(step_ms))
+
+        if not has_wsum:
+            # 3. Persistent Incremental SAT (affected-cone all-args)
+            with IncrementalDeCAFSAT() as sat_aff:
+                for ev in setup:
+                    sat_aff.apply_move(ev, query_mode="none")
+                step_ms = []
+                for ev in stream:
+                    t0 = time.perf_counter()
+                    sat_aff.apply_move(ev, query_mode="affected")
+                    step_ms.append((time.perf_counter() - t0) * 1000.0)
+            sat_aff_cum.append(sum(step_ms))
+            sat_aff_meds.append(statistics.median(step_ms))
+
+            # 4. Persistent Incremental SAT (single target)
+            with IncrementalDeCAFSAT() as sat_tgt:
+                for ev in setup:
+                    sat_tgt.apply_move(ev, query_mode="none")
+                step_ms = []
+                for ev in stream:
+                    t0 = time.perf_counter()
+                    sat_tgt.apply_move(ev, query_mode="target", target=target)
+                    step_ms.append((time.perf_counter() - t0) * 1000.0)
+            sat_tgt_cum.append(sum(step_ms))
+            sat_tgt_meds.append(statistics.median(step_ms))
+
+            # 5. Optional from-scratch SAT
+            if include_from_scratch_sat:
+                fw_cur = fw0
+                step_ms = []
+                for ev in stream:
+                    t0 = time.perf_counter()
+                    fw_cur = apply_move(fw_cur, ev)
+                    evaluate_sat(fw_cur)
+                    step_ms.append((time.perf_counter() - t0) * 1000.0)
+                fs_sat_cum.append(sum(step_ms))
+                fs_sat_meds.append(statistics.median(step_ms))
+
+    med_inc_cum = statistics.median(inc_cum)
+    med_fs_cum = statistics.median(fs_cum)
+    out: dict[str, object] = {
+        "moves": len(stream),
+        "final_arguments": len(fw_check.arguments),
+        "mean_clusters_visited": round(total_clusters / max(1, len(stream)), 2),
+        "mean_macro_visited": round(total_macro / max(1, len(stream)), 2),
+        "k_min_recomputes": kmin_recomps,
+        "from_scratch_decaf_cum_ms": round(med_fs_cum, 3),
+        "from_scratch_decaf_med_ms": round(statistics.median(fs_meds), 3),
+        "incremental_decaf_cum_ms": round(med_inc_cum, 3),
+        "incremental_decaf_med_ms": round(statistics.median(inc_meds), 3),
+        "speedup_vs_from_scratch_decaf": round(med_fs_cum / max(med_inc_cum, 1e-6), 2),
+    }
+    if not has_wsum:
+        med_sat_aff = statistics.median(sat_aff_cum)
+        med_sat_tgt = statistics.median(sat_tgt_cum)
+        out.update(
+            {
+                "mean_sat_affected_args": round(sat_queried_total / max(1, len(stream)), 2),
+                "incremental_sat_affected_cum_ms": round(med_sat_aff, 3),
+                "incremental_sat_affected_med_ms": round(statistics.median(sat_aff_meds), 3),
+                "incremental_sat_target_cum_ms": round(med_sat_tgt, 3),
+                "incremental_sat_target_med_ms": round(statistics.median(sat_tgt_meds), 3),
+                "speedup_vs_inc_sat_affected": round(med_sat_aff / max(med_inc_cum, 1e-6), 2),
+                "speedup_vs_inc_sat_target": round(med_sat_tgt / max(med_inc_cum, 1e-6), 2),
+            }
+        )
+        if include_from_scratch_sat:
+            med_fs_sat = statistics.median(fs_sat_cum)
+            out.update(
+                {
+                    "from_scratch_sat_cum_ms": round(med_fs_sat, 3),
+                    "from_scratch_sat_med_ms": round(statistics.median(fs_sat_meds), 3),
+                    "speedup_vs_from_scratch_sat": round(med_fs_sat / max(med_inc_cum, 1e-6), 2),
+                }
+            )
+    else:
+        out.update(
+            {
+                "mean_sat_affected_args": None,
+                "incremental_sat_affected_cum_ms": None,
+                "incremental_sat_affected_med_ms": None,
+                "incremental_sat_target_cum_ms": None,
+                "incremental_sat_target_med_ms": None,
+                "speedup_vs_inc_sat_affected": None,
+                "speedup_vs_inc_sat_target": None,
+            }
+        )
+        if include_from_scratch_sat:
+            out.update(
+                {
+                    "from_scratch_sat_cum_ms": None,
+                    "from_scratch_sat_med_ms": None,
+                    "speedup_vs_from_scratch_sat": None,
+                }
+            )
+    return out
+
+
+def bench_incremental_vs_sat(seed: int, reps: int) -> dict[str, object]:
+    """Benchmark IncrementalEvaluator vs. persistent activation-literal CaDiCaL195 SAT."""
+    # Suite A: 8 clinical guideline histories (183 moves total; 7 SAT-encodable = 155 moves).
+    clinical_rows: list[dict[str, object]] = []
+    for sc, steps in all_clinical_scenario_histories():
+        evs = [s.event for s in steps]
+        row = _time_stream_methods([], evs, sc.target, reps, include_from_scratch_sat=True)
+        clinical_rows.append({"scenario": sc.name, **row})
+
+    # Suite B: Large-scale growing multi-pathway forests (N = 100, 300, 1000; 60 moves each).
+    forest_rows: list[dict[str, object]] = []
+    for n_base in (100, 300, 1000):
+        setup, stream, target = _make_large_online_workload(n_base, online_moves=60, seed=seed)
+        row = _time_stream_methods(setup, stream, target, reps, include_from_scratch_sat=False)
+        forest_rows.append({"base_arguments": n_base, **row})
+
+    # Suite C: Adversarial growing coupled diamonds (c = 1..8) showing exact SAT crossover.
+    stages = _make_growing_diamond_stages(max_c=8)
+    diamond_rows: list[dict[str, object]] = []
+    prefix: list[MoveEvent] = []
+    for c, stage_evs, target in stages:
+        if c in (1, 2, 4, 6, 8):
+            row = _time_stream_methods(
+                prefix, stage_evs, target, reps, include_from_scratch_sat=False
+            )
+            diamond_rows.append({"c": c, "worlds": 1 << c, **row})
+        prefix = [*prefix, *stage_evs]
+
+    return {
+        "clinical_histories": clinical_rows,
+        "large_scale_forests": forest_rows,
+        "adversarial_growing_diamonds": diamond_rows,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run DeCAF benchmarks.")
     parser.add_argument("--seed", type=int, default=2026)
@@ -1370,6 +2242,7 @@ def main() -> None:
         "diamonds": bench_diamonds_and_budget(args.reps),
         "clinical_scenarios": bench_clinical_scenarios(args.reps),
         "incremental_replay": bench_incremental_replay(args.reps),
+        "incremental_vs_sat": bench_incremental_vs_sat(args.seed, args.reps),
     }
     payload = json.dumps(results, indent=2)
     if args.output is not None:

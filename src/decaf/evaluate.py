@@ -471,11 +471,14 @@ def evaluate_conditioned(
     used: set[str] = set()
     count = 0
     position = {vertex: i for i, vertex in enumerate(graph.topological_order)}
-    requested_cones = {
-        name: _cone(graph, name)
-        for kind, name in graph.topological_order
-        if kind == "hub" and name in requested
-    }
+    depth: dict[Vertex, int] = dict.fromkeys(graph.topological_order, 0)
+    for vertex in graph.topological_order:
+        next_d = depth[vertex] + 1
+        for target in graph.outgoing[vertex]:
+            if next_d > depth[target]:
+                depth[target] = next_d
+    ordered_requested = sorted(requested, key=lambda hub_id: (depth[("hub", hub_id)], hub_id))
+    requested_cones = {name: _cone(graph, name) for name in ordered_requested}
     selected_cones = (
         requested_cones
         if max_worlds is None

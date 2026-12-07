@@ -18,6 +18,7 @@ from decaf import (
     DependencyTemplate,
     Gate,
     HubTemplate,
+    MoveEvent,
     add_dependency,
     add_gate,
     add_option,
@@ -520,6 +521,68 @@ class RecordedMove:
     before: DeCAF
     after: DeCAF
     replay_fn: Callable[[], DeCAF]
+    event: MoveEvent
+
+
+def _to_move_event(kind: str, args: tuple[object, ...], kwargs: dict[str, object]) -> MoveEvent:
+    if kind == "dependency":
+        hub_id = str(args[0])
+        arg_id = str(args[1])
+        hub_type = str(args[2])
+        return MoveEvent("dependency", arg_id, hub_id=hub_id, hub_type=hub_type)
+    if kind == "rival":
+        hub_id = str(args[0])
+        arg_id = str(args[1])
+        beta_value = bool(args[2])
+        exh = kwargs.get("exhaustiveness_id", args[3] if len(args) > 3 else None)
+        return MoveEvent(
+            "rival",
+            arg_id,
+            hub_id=hub_id,
+            beta_value=beta_value,
+            exhaustiveness_id=None if exh is None else str(exh),
+        )
+    if kind == "option":
+        hub_id = str(args[0])
+        arg_id = str(args[1])
+        hub_type_v = kwargs.get("hub_type", args[2] if len(args) > 2 else None)
+        exh = kwargs.get("exhaustiveness_id", args[3] if len(args) > 3 else None)
+        return MoveEvent(
+            "option",
+            arg_id,
+            hub_id=hub_id,
+            hub_type=None if hub_type_v is None else str(hub_type_v),
+            exhaustiveness_id=None if exh is None else str(exh),
+        )
+    if kind == "reply":
+        arg_id = str(args[0])
+        target_v = kwargs.get("target_id", args[1] if len(args) > 1 else None)
+        mutual_v = bool(kwargs.get("mutual", False))
+        rels_v = kwargs.get("reliances", ())
+        assert isinstance(rels_v, (tuple, list))
+        arg_type_v = kwargs.get("arg_type")
+        return MoveEvent(
+            "reply",
+            arg_id,
+            target_id=None if target_v is None else str(target_v),
+            mutual=mutual_v,
+            reliances=tuple(str(r) for r in rels_v),
+            arg_type=None if arg_type_v is None else str(arg_type_v),
+        )
+    if kind == "gate":
+        gate_id = str(args[0])
+        target_id = str(args[1])
+        edge_kind = str(args[2])
+        gate = args[3]
+        assert isinstance(gate, Gate)
+        return MoveEvent(
+            "gate",
+            gate_id,
+            target_id=target_id,
+            edge_kind="attack" if edge_kind == "attack" else "reliance",
+            spec=gate,
+        )
+    raise ValueError(f"unsupported recorded move kind: {kind}")
 
 
 def all_clinical_scenario_histories() -> tuple[tuple[ClinicalScenario, tuple[RecordedMove, ...]], ...]:
@@ -551,6 +614,7 @@ def all_clinical_scenario_histories() -> tuple[tuple[ClinicalScenario, tuple[Rec
                         before=fw,
                         after=nxt,
                         replay_fn=lambda f=fn, prev=fw, a=args, kw=kwargs: f(prev, *a, **kw),
+                        event=_to_move_event(kind, args, dict(kwargs)),
                     )
                 )
                 return nxt

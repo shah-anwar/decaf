@@ -13,6 +13,7 @@ from .evaluate import (
 )
 from .explain import ExplanationTree, explain, render_text
 from .flatten import DungAF, flatten, grounded, preferred_extensions, sceptical_preferred
+from .incremental import IncrementalEvaluator, IncrementalUpdate
 from .moves import (
     MoveEvent,
     add_dependency,
@@ -59,6 +60,8 @@ __all__ = [
     "HubId",
     "HubState",
     "HubTemplate",
+    "IncrementalEvaluator",
+    "IncrementalUpdate",
     "Label",
     "MacroGraph",
     "MoveError",
