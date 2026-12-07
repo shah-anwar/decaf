@@ -13,10 +13,10 @@ DeCAF extends append-only, scheme-governed, rooted **reply forests** to handle f
 
 The companion codebase implements and verifies the paper's core results:
 
-- **Soundness and exactness of forward split-point cutset conditioning** (Theorem 2): bottom-up evaluation is sound for any conditioning set $K$ (enabling an anytime pass-budget fallback), polynomial and exact on the read-once fragment ($K = \varnothing$), and exact in FPT$(k+c)$ time whenever $K$ satisfies the forward split-point criterion.
+- **Soundness and exactness of forward split-point cutset conditioning** (Theorem 2): bottom-up evaluation is sound for any conditioning set $K$ (enabling an anytime pass-budget fallback), polynomial and exact on the read-once fragment ($K = \varnothing$), and exact in $\mathrm{FPT}(k+c)$ time whenever $K$ satisfies the forward split-point criterion.
 - **Unique least structural conditioning set $K_{\min}$** (Corollary 1): every well-formed DeCAF has a unique least structural conditioning set $K_{\min} \subseteq K_{\mathrm{fork}}$, computable in $O(|\mathcal{H}|\cdot N)$ time via `compute_min_conditioning_set` and used by default in `evaluate_conditioned`.
 - **Clique–preferred equivalence** (Theorem 3): for every well-formed DeCAF with unattacked exhaustiveness arguments and Boolean dependency gates ($\Delta_g \subseteq \mathcal{H}_{\mathrm{dep}}$), full three-valued sceptical acceptance over joint choice resolutions (with hub options read by selection) coincides pointwise with sceptical preferred acceptance of its pure-Dung clique encoding.
-- **Well-founded deterministic explanations** (Proposition 5): grounded justification ranks inside each extended reply tree eliminate circular explanations across mutual rebuts and explicitly separate all six causes of `UNDEC` labels.
+- **Well-founded deterministic explanations** (Proposition 4): grounded justification ranks inside each extended reply tree eliminate circular explanations across mutual rebuts and explicitly separate all six causes of `UNDEC` labels.
 
 ## Repository layout
 
@@ -62,7 +62,7 @@ Key evaluation and history APIs:
 
 - `evaluate(framework)` runs the single-pass per-hub evaluator (exact on read-once frameworks; sound in general).
 - `evaluate_conditioned(framework, conditioning_set=..., max_worlds=..., trace=...)` runs forward split-point cutset conditioning, **defaulting to $K_{\min}$** (`compute_min_conditioning_set`; `compute_fork_set` is also exported). `budget_undec` flags undecided arguments in omitted cones that may become decided under additional conditioning.
-- `result.labels` holds internal labels; `result.display_labels` holds $\operatorname{Ex}(H)$-guarded hub-committed labels (sound for sceptical selection). For weighted threshold gates, float inputs use their decimal spelling in the sum.
+- `result.labels` holds internal labels; `result.display_labels` holds hub-committed labels guarded by $\mathrm{Ex}(H)$ (sound for sceptical selection). For weighted threshold gates, float inputs use their decimal spelling in the sum.
 - Dependency gates (`DEP_ALL`, `DEP_ANY`, `DEP_NONE`, `AT_LEAST`, `WSUM`) reference stable dependency-hub IDs ($\Delta_g \subseteq \mathcal{H}_{\mathrm{dep}}$), so 1-Hubs grow into rival hubs without rewiring.
 - `MoveEvent`, `apply_move`, `annotate_gate`, `to_dict`, `MoveEvent.from_dict`, and `replay(events, prefix=n)` support append-only serialisation and prefix replay.
 
