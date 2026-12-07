@@ -61,7 +61,7 @@ Build completed successfully (28 jobs).
 | Theorem 2(1) | `theorem2_sound` | [Soundness.lean](Decaf/Soundness.lean) |
 | Theorem 2(2) | `theorem2_exact`, `read_once_exact`, `fork_set_exact` | [Exactness.lean](Decaf/Exactness.lean) |
 | Fork set validity | `forkSet_is_conditioning_set` | [Conditioning.lean](Decaf/Conditioning.lean) |
-| Remark 2 / Theorem 3 | `theorem3_clique_preferred_equivalence`, `theorem3_option`, `theorem3_nonoption`, `theorem3_three_valued` | [CliqueEquivalence.lean](Decaf/CliqueEquivalence.lean) |
+| Remark 2 / Theorem 3 & Corollary 2 | `theorem3_clique_preferred_equivalence`, `theorem3_option`, `theorem3_nonoption`, `theorem3_three_valued`, `display_exact_selection`, `theorem3_conditioned_all_arguments`, `theorem3_minConditioningSet_all_arguments` | [CliqueEquivalence.lean](Decaf/CliqueEquivalence.lean) |
 | Figure 3 & witnesses | `fig3_wellFormed`, `fig3_H3_conditioning`, `fig3_H4_not_conditioning`, `fig3_conditioned_y_out`, `serialFork_strict_subset`, `rivalDepGate_wellFormed` | [Examples.lean](Decaf/Examples.lean) |
 
 `UnattackedExhaustiveness` requires that each explicit exhaustiveness root be free of original attackers and flattened incoming feed attackers. An emitter reliance into exhaustiveness contributes an attacker through its helper. This is the unattacked condition used by the paper's executable clique probe. The proof covers mutual rebuts attached to hub options. It preserves an observed reply-tree label by selecting its internally accepted root when needed, then completes the later choices. The two preferred unanimity tests are equivalent to the resolution tests, with `theorem3_three_valued` giving equality of the resulting labels.
@@ -80,7 +80,7 @@ In the well-formed Figure 3 variant `serialFork`, both feeds into the discharge 
 
 ## Module sizes
 
-Counts include comments and blank lines. The Lean sources contain 6193 lines.
+Counts include comments and blank lines. The Lean sources contain 6541 lines.
 
 | File | Lines | Content |
 | --- | ---: | --- |
@@ -94,9 +94,9 @@ Counts include comments and blank lines. The Lean sources contain 6193 lines.
 | [Conditioning.lean](Decaf/Conditioning.lean) | 462 | Multiplicity-sensitive paths, independence, separation, fork sets and the minimum conditioning set |
 | [Exactness.lean](Decaf/Exactness.lean) | 1284 | Local realizability, feasibility, extension and Theorem 2(2) |
 | [Dung.lean](Decaf/Dung.lean) | 365 | Admissibility, preferred extensions, stability and SCC decomposition |
-| [CliqueEquivalence.lean](Decaf/CliqueEquivalence.lean) | 1822 | Pure-Dung encoding and the three-valued equivalence |
+| [CliqueEquivalence.lean](Decaf/CliqueEquivalence.lean) | 2167 | Pure-Dung encoding, three-valued equivalence, and exact sceptical selection for all arguments |
 | [Examples.lean](Decaf/Examples.lean) | 533 | Figure 3, strict fork-set inclusion witness, and rival-hub dependency gate witness |
-| [MainTheorems.lean](Decaf/MainTheorems.lean) | 12 | Public imports and axiom audit |
+| [MainTheorems.lean](Decaf/MainTheorems.lean) | 15 | Public imports and axiom audit |
 
 ## Checked statements
 

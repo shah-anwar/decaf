@@ -9,4 +9,7 @@ import Decaf.Examples
 #print axioms Decaf.minConditioningSet_is_conditioning_set
 #print axioms Decaf.minConditioningSet_subset
 #print axioms Decaf.theorem3_clique_preferred_equivalence
+#print axioms Decaf.display_exact_selection
+#print axioms Decaf.theorem3_conditioned_all_arguments
+#print axioms Decaf.theorem3_minConditioningSet_all_arguments
 

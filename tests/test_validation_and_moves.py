@@ -452,3 +452,129 @@ def test_read_once_complete_bipartite_ktt_has_zero_conditioning_set():
     assert is_read_once(framework, base)
     assert compute_min_conditioning_set(framework, base) == frozenset()
     assert base.labels == evaluate_oracle(framework).labels
+
+
+def test_display_labels_under_k_min_equal_exact_sceptical_selection():
+    # Verify Corollary 2: Ex(H)-guarded display_labels on exact K_min consensus
+    # coincide with sceptical selection on all options (including challenged exhaustiveness).
+    for challenge_eps in (False, True):
+        fw = add_reply(DeCAF(), "y")
+        fw = add_option(fw, "H1", "a1", hub_type="choice")
+        fw = add_option(fw, "H1", "a2", exhaustiveness_id="e1")
+        fw = add_option(fw, "H2", "b1", hub_type="choice")
+        fw = add_option(fw, "H2", "b2", exhaustiveness_id="e2")
+        fw = add_gate(fw, "g_kill", "b2", "attack", Gate("g_kill", HubTemplate.ALL, "H1", {"a1": True, "a2": True}))
+        fw = add_gate(fw, "g_y1", "y", "attack", Gate("g_y1", HubTemplate.ALL, "H1", {"a1": True, "a2": False}))
+        fw = add_gate(fw, "g_y2", "y", "attack", Gate("g_y2", HubTemplate.ALL, "H2", {"b1": True, "b2": False}))
+        if challenge_eps:
+            fw = add_reply(fw, "omit_e2", "e2")
+
+        exact = evaluate_conditioned(fw)
+        option_hub = {opt: h.id for h in fw.hubs for opt in h.options}
+        sel = {}
+        for world in enumerate_resolutions(fw):
+            for arg, lbl in world.labels.items():
+                obs = (
+                    (Label.IN if world.choices[option_hub[arg]] == arg else Label.OUT)
+                    if arg in option_hub
+                    else lbl
+                )
+                if sel.setdefault(arg, obs) is not obs:
+                    sel[arg] = Label.UNDEC
+        assert exact.display_labels == sel
+
+
+def test_proposition3_serial_diamond_path_decomposition_width_at_most_3():
+    # Build the connected serial chain of m binary diamond hubs from Proposition 3(2)
+    # and verify the explicit path decomposition (max bag size 4 => pathwidth/tw <= 3).
+    from itertools import permutations
+
+    m = 6
+    fw = DeCAF()
+    for i in range(m):
+        fw = add_option(fw, f"H{i}", f"x{i}_1", hub_type="choice")
+        fw = add_option(fw, f"H{i}", f"x{i}_2", exhaustiveness_id=f"e{i}")
+        fw = add_reply(fw, f"y{i}")
+        fw = add_gate(
+            fw,
+            f"g{i}_1",
+            f"y{i}",
+            "attack",
+            Gate(f"g{i}_1", HubTemplate.ALL, f"H{i}", {f"x{i}_1": True, f"x{i}_2": False}),
+        )
+        fw = add_gate(
+            fw,
+            f"g{i}_2",
+            f"y{i}",
+            "attack",
+            Gate(f"g{i}_2", HubTemplate.ALL, f"H{i}", {f"x{i}_1": False, f"x{i}_2": True}),
+        )
+    for i in range(m - 1):
+        fw = add_gate(
+            fw,
+            f"c{i}",
+            f"y{i + 1}",
+            "attack",
+            Gate(f"c{i}", HubTemplate.ALL, f"H{i}", {f"x{i}_1": True, f"x{i}_2": False}),
+        )
+    assert len(compute_min_conditioning_set(fw, evaluate(fw))) == m
+
+    # Build Definition 12 clique encoding vertices & undirected edges
+    verts = set(fw.arguments)
+    edges: set[frozenset[str]] = {frozenset((e.source, e.target)) for e in fw.attacks}
+    for i in range(m):
+        for a, b in permutations((f"x{i}_1", f"x{i}_2"), 2):
+            edges.add(frozenset((a, b)))
+        for k, opt in ((1, f"x{i}_1"), (2, f"x{i}_2")):
+            h = f"h{i}_{k}"
+            verts.add(h)
+            edges.add(frozenset((opt, h)))
+            edges.add(frozenset((h, f"g{i}_{k}")))
+        if i < m - 1:
+            hc = f"hc{i}"
+            verts.add(hc)
+            edges.add(frozenset((f"x{i}_1", hc)))
+            edges.add(frozenset((hc, f"c{i}")))
+
+    # Explicit path-decomposition bags B_{i,0}..B_{i,6} + singleton exhaustiveness bags
+    bags: list[frozenset[str]] = []
+    for i in range(m):
+        if i > 0:
+            bags.append(frozenset((f"c{i - 1}", f"y{i}")))
+        bags.append(frozenset((f"y{i}", f"x{i}_1", f"x{i}_2")))
+        bags.append(frozenset((f"y{i}", f"x{i}_1", f"x{i}_2", f"h{i}_2")))
+        bags.append(frozenset((f"y{i}", f"x{i}_1", f"h{i}_2", f"g{i}_2")))
+        bags.append(frozenset((f"y{i}", f"x{i}_1", f"h{i}_1")))
+        bags.append(frozenset((f"y{i}", f"x{i}_1", f"h{i}_1", f"g{i}_1")))
+        if i < m - 1:
+            bags.append(frozenset((f"x{i}_1", f"hc{i}", f"c{i}")))
+    for i in range(m):
+        bags.append(frozenset((f"e{i}",)))
+
+    # 1. Width <= 3 (max bag size <= 4)
+    assert max(len(b) for b in bags) == 4
+    # 2. Vertex coverage
+    assert set().union(*bags) == verts
+    # 3. Edge coverage
+    for edge in edges:
+        assert any(edge <= b for b in bags), edge
+    # 4. Running intersection property (every vertex appears in a contiguous range of bags)
+    for v in verts:
+        indices = [idx for idx, b in enumerate(bags) if v in b]
+        assert indices == list(range(indices[0], indices[-1] + 1)), (v, indices)
+
+
+def test_approximate_conditioning_explanation_distinguished_from_exact():
+    # In Figure 3 (H3 -> q2 in H4, both -> y), {H4} is NOT a conditioning set.
+    fw = add_reply(DeCAF(), "y")
+    fw = add_option(add_option(fw, "H3", "p1", hub_type="choice"), "H3", "p2", exhaustiveness_id="e3")
+    fw = add_option(add_option(fw, "H4", "q1", hub_type="choice"), "H4", "q2", exhaustiveness_id="e4")
+    fw = add_gate(fw, "gc", "q2", "attack", Gate("gc", HubTemplate.ALL, "H3", {"p1": False, "p2": True}))
+    fw = add_gate(fw, "g3", "y", "attack", Gate("g3", HubTemplate.ALL, "H3", {"p1": True, "p2": False}))
+    fw = add_gate(fw, "g4", "y", "attack", Gate("g4", HubTemplate.ALL, "H4", {"q1": True, "q2": False}))
+
+    approx = evaluate_conditioned(fw, {"H4"}, trace=True)
+    exact = evaluate_conditioned(fw, {"H3"}, trace=True)
+    assert explain(fw, approx, "y").reason == "approximate conditioned"
+    assert "sound approximate runs" in render_text(explain(fw, approx, "y"))
+    assert explain(fw, exact, "y").reason == "conditioned"

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .errors import DecafError
-from .evaluate import evaluate, evaluate_conditioned
+from .evaluate import evaluate, evaluate_conditioned, is_conditioning_set
 from .flatten import _grounded_with_ranks
 from .templates import is_resolution_template, option_value
 from .types import (
@@ -302,7 +302,9 @@ def explain(framework: DeCAF, result: EvaluationResult, arg: str) -> Explanation
         return _Walk(framework, result, None).argument(arg)
     if result.labels[arg] is Label.UNDEC and arg in result.budget_undec:
         branches.append(ExplanationTree(arg, Label.UNDEC, "budget incomplete"))
-    return ExplanationTree(arg, result.labels[arg], "conditioned", tuple(branches))
+    exact = is_conditioning_set(framework, base, result.conditioning_set)
+    reason = "conditioned" if exact else "approximate conditioned"
+    return ExplanationTree(arg, result.labels[arg], reason, tuple(branches))
 
 
 def render_text(tree: ExplanationTree, names: Mapping[str, str] | None = None) -> str:
@@ -393,6 +395,13 @@ def render_text(tree: ExplanationTree, names: Mapping[str, str] | None = None) -
                 runs = [clause(child) for child in children]
                 return f"{name} is {node.label} across the admissible runs. " + ". ".join(
                     run[0].upper() + run[1:] for run in runs
+                )
+            case "approximate conditioned":
+                runs = [clause(child) for child in children]
+                return (
+                    f"{name} is {node.label} across the sound approximate runs "
+                    "(which may include worlds not realised by any joint resolution). "
+                    + ". ".join(run[0].upper() + run[1:] for run in runs)
                 )
         raise DecafError(f"unknown explanation rule: {node.reason!r}")
 

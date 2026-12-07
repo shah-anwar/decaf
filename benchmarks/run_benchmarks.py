@@ -1,30 +1,42 @@
 """Reproducible verification-profile and performance benchmarks for DeCAF.
 
 Measures:
-  1. Structural profile of the 5,700-framework Theorem 2 differential corpus.
-  2. Comparative runtime & precision across: per-hub (evaluate), K_min, K_fork,
-     exhaustive resolution oracle, incremental SAT (PySAT CaDiCaL195), and
-     whole-graph clique preferred extensions (on small Boolean instances).
-  3. Adversarial and structured scaling families:
-     - Serial fork-feeders (exponential savings of K_min over K_fork)
-     - High-treewidth read-once bipartite grids K_{t,t} (c = 0, tw >= t)
-     - Overlapping reconvergent diamond chains (scaling c and k, pruning,
-       and pass-budget anytime precision curves).
+  1. Hardware/software environment and repeated-timing methodology.
+  2. Exact structural profile of the 5,700-framework Theorem 2 differential corpus.
+  3. Head-to-head runtime comparison on 80 seeded 3-hub Boolean reconvergent
+     frameworks (plus matched n=20 subset) across:
+       - Per-hub (evaluate, approximate)
+       - K_min conditioned (default exact)
+       - K_fork conditioned
+       - Exhaustive Definition 8 oracle
+       - Direct DeCAF Tseitin CNF + incremental CDCL SAT (CaDiCaL195; encode & solve split)
+       - Competitive SAT-based pure-Dung stable solver on Clique(F) (CaDiCaL195)
+       - Exhaustive preferred-extension reference enumerator on Clique(F) (matched n=20)
+  4. Adversarial & structured scaling families (serial fork-feeders, read-once K_{t,t},
+     unpruned & pruned diamonds, and anytime pass-budget curve).
+  5. Eight stylised multi-pathway clinical guideline scenarios.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
+import platform
 import random
 import statistics
 import sys
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from itertools import combinations, permutations
 from math import prod
 from pathlib import Path
+from typing import TypeVar
+
+from clinical_scenarios import all_clinical_scenarios
 
 from decaf import (
     DeCAF,
@@ -49,8 +61,10 @@ from decaf import (
 )
 
 try:
+    import pysat
     from pysat.solvers import Cadical195
 except ImportError:  # pragma: no cover
+    pysat = None  # type: ignore[assignment]
     Cadical195 = None  # type: ignore[assignment,misc]
 
 IN, OUT, UNDEC = Label.IN, Label.OUT, Label.UNDEC
@@ -59,7 +73,58 @@ BOOLEAN_DEP = (
     DependencyTemplate.DEP_ANY,
     DependencyTemplate.DEP_NONE,
 )
-RES_HUB = (HubTemplate.ALL, HubTemplate.PRESENCE, HubTemplate.ABSENCE, HubTemplate.ABSENCE_V)
+T = TypeVar("T")
+
+
+# ---------------------------------------------------------------------------
+# Environment metadata & repeated timing helper
+# ---------------------------------------------------------------------------
+
+
+def _total_ram_gb() -> float | None:
+    if sys.platform == "win32":
+        class _MemStatus(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = _MemStatus()
+        st.dwLength = ctypes.sizeof(_MemStatus)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return round(st.ullTotalPhys / (1024**3), 1)
+    return None
+
+
+def environment_info(reps: int) -> dict[str, object]:
+    return {
+        "os": platform.platform(),
+        "processor": platform.processor() or platform.machine(),
+        "cpu_count_logical": os.cpu_count(),
+        "ram_gb": _total_ram_gb(),
+        "python_version": sys.version.split()[0],
+        "pysat_version": getattr(pysat, "__version__", None),
+        "timing_repetitions": reps,
+        "warmup_runs": 1,
+    }
+
+
+def _median_ms(reps: int, fn: Callable[..., T], *args: object, **kwargs: object) -> tuple[float, T]:
+    """Run 1 warm-up call + `reps` timed calls; return (median_ms, result)."""
+    res = fn(*args, **kwargs)
+    times: list[float] = []
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        res = fn(*args, **kwargs)
+        times.append((time.perf_counter() - t0) * 1000.0)
+    return statistics.median(times), res
 
 
 # ---------------------------------------------------------------------------
@@ -148,13 +213,11 @@ def encode_decaf_cnf(framework: DeCAF) -> tuple[list[list[int]], dict[str, int]]
             pos = [choose[(hub.id, opt)] for opt in hub.options if hub.beta[opt]]
             cnf.bind_or(ev, pos)
 
-    # Mutual rebut orientations
     orient: dict[tuple[str, str], int] = {}
     for edge in framework.attacks:
         if edge.mutual and edge.source < edge.target:
             orient[(edge.source, edge.target)] = cnf.var()
 
-    # Gate template values
     gate_val: dict[str, int] = {}
     for gate in framework.gates:
         gv = cnf.var()
@@ -177,7 +240,6 @@ def encode_decaf_cnf(framework: DeCAF) -> tuple[list[list[int]], dict[str, int]]
                 elif t > len(dep_lits):
                     cnf.clauses.append([-gv])
                 else:
-                    # Exact DP for sum(dep_lits) >= t
                     prev: list[int | None] = [None] * (t + 1)
                     for x in dep_lits:
                         curr: list[int | None] = [None] * (t + 1)
@@ -185,7 +247,9 @@ def encode_decaf_cnf(framework: DeCAF) -> tuple[list[list[int]], dict[str, int]]
                             if j == 1:
                                 curr[j] = x if prev[1] is None else cnf.add_or([prev[1], x])
                             else:
-                                with_x = None if prev[j - 1] is None else cnf.add_and([prev[j - 1], x])
+                                with_x = (
+                                    None if prev[j - 1] is None else cnf.add_and([prev[j - 1], x])
+                                )
                                 if prev[j] is None and with_x is None:
                                     curr[j] = None
                                 elif prev[j] is None:
@@ -235,7 +299,6 @@ def encode_decaf_cnf(framework: DeCAF) -> tuple[list[list[int]], dict[str, int]]
                 else:
                     raise ValueError(f"SAT encoder does not support {gate.template}")
 
-    # Reinstatement equation for each argument
     strict_in: dict[str, list[str]] = {a: [] for a in framework.arguments}
     mutual_in: dict[str, list[str]] = {a: [] for a in framework.arguments}
     for edge in framework.attacks:
@@ -272,27 +335,37 @@ def encode_decaf_cnf(framework: DeCAF) -> tuple[list[list[int]], dict[str, int]]
     return cnf.clauses, arg_var
 
 
-def evaluate_sat(
-    framework: DeCAF, *, target: str | None = None
+def _solve_cnf(
+    clauses: list[list[int]], arg_var: dict[str, int], targets: list[str]
 ) -> dict[str, Label]:
-    """Exact sceptical evaluation via incremental CDCL SAT (CaDiCaL195)."""
     if Cadical195 is None:
         raise RuntimeError("python-sat is not installed (install with `pip install -e '.[bench]'`)")
-    clauses, arg_var = encode_decaf_cnf(framework)
-    targets = [target] if target is not None else sorted(framework.arguments)
     out: dict[str, Label] = {}
     with Cadical195(bootstrap_with=clauses) as solver:
         for a in targets:
             v = arg_var[a]
             can_in = solver.solve(assumptions=[v])
             can_out = solver.solve(assumptions=[-v])
-            if can_in and not can_out:
-                out[a] = IN
-            elif can_out and not can_in:
-                out[a] = OUT
-            else:
-                out[a] = UNDEC
+            out[a] = IN if can_in and not can_out else OUT if can_out and not can_in else UNDEC
     return out
+
+
+def evaluate_sat_split(
+    framework: DeCAF, *, target: str | None = None
+) -> tuple[float, float, dict[str, Label]]:
+    """Return (encode_ms, solve_ms, labels) for direct DeCAF CNF + CaDiCaL195."""
+    t0 = time.perf_counter()
+    clauses, arg_var = encode_decaf_cnf(framework)
+    t1 = time.perf_counter()
+    targets = [target] if target is not None else sorted(framework.arguments)
+    labels = _solve_cnf(clauses, arg_var, targets)
+    t2 = time.perf_counter()
+    return (t1 - t0) * 1000.0, (t2 - t1) * 1000.0, labels
+
+
+def evaluate_sat(framework: DeCAF, *, target: str | None = None) -> dict[str, Label]:
+    _, _, labels = evaluate_sat_split(framework, target=target)
+    return labels
 
 
 def clique_encode_boolean(framework: DeCAF) -> DungAF:
@@ -372,43 +445,68 @@ def clique_encode_boolean(framework: DeCAF) -> DungAF:
     return DungAF(frozenset(arguments), frozenset(attacks))
 
 
+def evaluate_clique_sat_split(
+    framework: DeCAF, *, target: str | None = None
+) -> tuple[float, float, dict[str, Label]]:
+    """Competitive SAT-based pure-Dung stable/preferred solver on Clique(F) (ICCMA style).
+
+    Encodes Clarke's completion `a <-> AND_{(b,a) in R} not b` directly on Clique(F)
+    (valid because every preferred extension of Clique(F) is stable by Appendix B Step 1).
+    Returns (encode_ms, solve_ms, original_argument_labels).
+    """
+    t0 = time.perf_counter()
+    af = clique_encode_boolean(framework)
+    cnf = _CNFBuilder()
+    var = {a: cnf.var() for a in sorted(af.arguments)}
+    attackers: dict[str, list[str]] = {a: [] for a in af.arguments}
+    for src, dst in af.attacks:
+        attackers[dst].append(src)
+    for a in sorted(af.arguments):
+        cnf.bind_and(var[a], [-var[b] for b in attackers[a]])
+    t1 = time.perf_counter()
+    targets = [target] if target is not None else sorted(framework.arguments)
+    labels = _solve_cnf(cnf.clauses, var, targets)
+    t2 = time.perf_counter()
+    return (t1 - t0) * 1000.0, (t2 - t1) * 1000.0, labels
+
+
 # ---------------------------------------------------------------------------
 # Structured / adversarial graph family generators
 # ---------------------------------------------------------------------------
 
 
 def make_serial_fork_feeder(chain_len: int, arity: int = 2) -> DeCAF:
-    """Chain of `chain_len` single-wire hubs feeding a reconvergent fork hub H_f.
-
-    Every hub in the chain belongs to K_fork (|K_fork| = chain_len + 1),
-    whereas K_min = {H_f} (size 1, only `arity` worlds instead of `arity^(chain_len+1)`).
-    """
     fw = add_reply(DeCAF(), "y")
     for i in range(chain_len):
         h = f"C{i}"
         for j in range(arity):
             fw = add_option(
-                fw, h, f"c{i}_{j}", hub_type="choice", exhaustiveness_id=f"ec{i}" if j == 1 else None
+                fw,
+                h,
+                f"c{i}_{j}",
+                hub_type="choice",
+                exhaustiveness_id=f"ec{i}" if j == 1 else None,
             )
     for j in range(arity):
         fw = add_option(
             fw, "Hf", f"f_{j}", hub_type="choice", exhaustiveness_id="ef" if j == 1 else None
         )
-    # Single-wire chain: C0 -> C1_0 -> ... -> Hf_0
     for i in range(chain_len):
         src = f"C{i}"
         target = f"c{i + 1}_0" if i + 1 < chain_len else "f_0"
         beta = {f"c{i}_{j}": (j == 0) for j in range(arity)}
-        fw = add_gate(fw, f"link{i}", target, "attack", Gate(f"link{i}", HubTemplate.ALL, src, beta))
-    # Parallel reconvergent gates from Hf into y (making y = OUT across all options of Hf)
+        fw = add_gate(
+            fw, f"link{i}", target, "attack", Gate(f"link{i}", HubTemplate.ALL, src, beta)
+        )
     for j in range(arity):
         beta = {f"f_{r}": (r == j) for r in range(arity)}
-        fw = add_gate(fw, f"fork{j}", "y", "attack", Gate(f"fork{j}", HubTemplate.ALL, "Hf", beta))
+        fw = add_gate(
+            fw, f"fork{j}", "y", "attack", Gate(f"fork{j}", HubTemplate.ALL, "Hf", beta)
+        )
     return fw
 
 
 def make_read_once_ktt(t: int) -> DeCAF:
-    """Complete bipartite read-once emission K_{t,t}: c = 0, treewidth >= t."""
     fw = DeCAF()
     for i in range(t):
         fw = add_dependency(fw, f"D{i}", f"d{i}", "fact")
@@ -423,29 +521,26 @@ def make_read_once_ktt(t: int) -> DeCAF:
 def make_reconvergent_diamonds(
     c: int, k: int = 2, *, upstream_pruning: bool = False
 ) -> DeCAF:
-    """Chain of `c` overlapping reconvergent hubs of arity `k`.
-
-    Each hub H_i has two complementary gates attacking a shared target y_i
-    (so per-hub leaves y_i UNDEC while exact conditioning decides y_i = OUT),
-    plus a coupling gate from H_i to H_{i+1}'s first option so all c hubs lie
-    in one overlapping cone.
-    """
     fw = DeCAF()
     for i in range(c):
         h = f"H{i}"
         for j in range(k):
             fw = add_option(
-                fw, h, f"x{i}_{j}", hub_type="choice", exhaustiveness_id=f"e{i}" if j == 1 else None
+                fw,
+                h,
+                f"x{i}_{j}",
+                hub_type="choice",
+                exhaustiveness_id=f"e{i}" if j == 1 else None,
             )
         fw = add_reply(fw, f"y{i}")
         for j in range(k):
             beta = {f"x{i}_{r}": (r == j) for r in range(k)}
-            fw = add_gate(fw, f"g{i}_{j}", f"y{i}", "attack", Gate(f"g{i}_{j}", HubTemplate.ALL, h, beta))
+            fw = add_gate(
+                fw, f"g{i}_{j}", f"y{i}", "attack", Gate(f"g{i}_{j}", HubTemplate.ALL, h, beta)
+            )
     for i in range(c - 1):
-        # Couple H_i into H_{i+1}: when upstream_pruning=True, option 0 of H_i eliminates
-        # options 1..k-1 of H_{i+1}, creating real prefix pruning.
+        beta = {f"x{i}_{r}": (r == 0) for r in range(k)}
         if upstream_pruning:
-            beta = {f"x{i}_{r}": (r == 0) for r in range(k)}
             for j in range(1, k):
                 fw = add_gate(
                     fw,
@@ -455,7 +550,6 @@ def make_reconvergent_diamonds(
                     Gate(f"prune{i}_{j}", HubTemplate.ALL, f"H{i}", beta),
                 )
         else:
-            beta = {f"x{i}_{r}": (r == 0) for r in range(k)}
             fw = add_gate(
                 fw,
                 f"couple{i}",
@@ -467,7 +561,6 @@ def make_reconvergent_diamonds(
 
 
 def make_mixed_reconvergent_sample(rng: random.Random, n_hubs: int = 3) -> DeCAF:
-    """Seeded random Boolean reconvergent DeCAF for head-to-head solver comparison."""
     fw = DeCAF()
     for i in range(2):
         fw = add_dependency(fw, f"D{i}", f"d{i}", "fact")
@@ -489,7 +582,6 @@ def make_mixed_reconvergent_sample(rng: random.Random, n_hubs: int = 3) -> DeCAF
         if rng.random() < 0.25:
             fw = add_reply(fw, f"m_{h}", opts[h][0], mutual=True)
 
-    # Boolean dependency gate (may include rival hub R)
     dep_inputs = rng.choice((("D0", "D1"), ("D0", "R"), ("D0", "D1", "R")))
     fw = add_gate(
         fw,
@@ -499,7 +591,6 @@ def make_mixed_reconvergent_sample(rng: random.Random, n_hubs: int = 3) -> DeCAF
         Gate("dep_g", rng.choice(BOOLEAN_DEP), dependencies=dep_inputs),
     )
 
-    # Reconvergent hub feeds
     for i, h in enumerate(hubs):
         vals = [True, False, *rng.choices((True, False, "D0", "R"), k=len(opts[h]) - 2)]
         rng.shuffle(vals)
@@ -512,7 +603,10 @@ def make_mixed_reconvergent_sample(rng: random.Random, n_hubs: int = 3) -> DeCAF
             Gate(f"ga_{h}", rng.choice((HubTemplate.ALL, HubTemplate.ABSENCE_V)), h, beta1),
         )
         target2 = opts[hubs[i + 1]][0] if i + 1 < len(hubs) else rng.choice(("y", "u"))
-        beta2 = {opt: (not v if isinstance(v, bool) else rng.choice((True, False))) for opt, v in beta1.items()}
+        beta2 = {
+            opt: (not v if isinstance(v, bool) else rng.choice((True, False)))
+            for opt, v in beta1.items()
+        }
         fw = add_gate(
             fw,
             f"gb_{h}",
@@ -528,17 +622,35 @@ def make_mixed_reconvergent_sample(rng: random.Random, n_hubs: int = 3) -> DeCAF
 # ---------------------------------------------------------------------------
 
 
-def _time_ms(fn, *args, **kwargs) -> tuple[float, object]:
-    t0 = time.perf_counter()
-    res = fn(*args, **kwargs)
-    return (time.perf_counter() - t0) * 1000.0, res
-
-
 def profile_theorem2_corpus() -> dict[str, object]:
-    """Profile the exact 5,700-framework differential corpus from tests/test_theorem2.py."""
+    """Profile the exact 5,700-framework corpus from tests/test_theorem2.py (matched RNG)."""
     tests_dir = Path(__file__).resolve().parent.parent / "tests"
     sys.path.insert(0, str(tests_dir))
     import test_theorem2 as t2  # type: ignore[import-not-found]
+
+    samples: list[DeCAF] = []
+    for seed, count in ((2001, 480), (2002, 5100)):
+        rng = random.Random(seed)
+        for i in range(count):
+            fw = t2._sample(rng, i)
+            samples.append(fw)
+            # Consume identical trailing RNG draws as test_theorem2 so every
+            # drawn framework matches the differential test suite verbatim.
+            hubs = tuple(hub.id for hub in fw.hubs)
+            for _ in hubs:
+                rng.random()
+                rng.choice((0.25, 0.6, 0.8))
+            rng.randint(0, 7)
+            for _ in range(2):
+                for _ in hubs:
+                    rng.random()
+
+    rng_chain = random.Random(2003)
+    for _ in range(120):
+        fw = t2._chained_sample(rng_chain)
+        samples.append(fw)
+        for _ in range(8):
+            rng_chain.randint(0, 7)
 
     arg_counts: list[int] = []
     hub_counts: list[int] = []
@@ -556,15 +668,6 @@ def profile_theorem2_corpus() -> dict[str, object]:
     total_decidable = 0
     total_lost_undec = 0
     gate_template_counts: Counter[str] = Counter()
-
-    samples: list[DeCAF] = []
-    for seed, count in ((2001, 480), (2002, 5100)):
-        rng = random.Random(seed)
-        for i in range(count):
-            samples.append(t2._sample(rng, i))
-    rng_chain = random.Random(2003)
-    for _ in range(120):
-        samples.append(t2._chained_sample(rng_chain))
 
     for fw in samples:
         arg_counts.append(len(fw.arguments))
@@ -602,10 +705,26 @@ def profile_theorem2_corpus() -> dict[str, object]:
 
     return {
         "total_frameworks": len(samples),
-        "arguments": {"min": min(arg_counts), "mean": round(statistics.mean(arg_counts), 2), "max": max(arg_counts)},
-        "hubs": {"min": min(hub_counts), "mean": round(statistics.mean(hub_counts), 2), "max": max(hub_counts)},
-        "edges": {"min": min(edge_counts), "mean": round(statistics.mean(edge_counts), 2), "max": max(edge_counts)},
-        "gates": {"min": min(gate_counts), "mean": round(statistics.mean(gate_counts), 2), "max": max(gate_counts)},
+        "arguments": {
+            "min": min(arg_counts),
+            "mean": round(statistics.mean(arg_counts), 2),
+            "max": max(arg_counts),
+        },
+        "hubs": {
+            "min": min(hub_counts),
+            "mean": round(statistics.mean(hub_counts), 2),
+            "max": max(hub_counts),
+        },
+        "edges": {
+            "min": min(edge_counts),
+            "mean": round(statistics.mean(edge_counts), 2),
+            "max": max(edge_counts),
+        },
+        "gates": {
+            "min": min(gate_counts),
+            "mean": round(statistics.mean(gate_counts), 2),
+            "max": max(gate_counts),
+        },
         "mutual_pairs_mean": round(statistics.mean(mutual_counts), 2),
         "rival_hubs_mean": round(statistics.mean(rival_hub_counts), 2),
         "challenged_exhaustiveness_hubs": challenged_eps,
@@ -615,10 +734,146 @@ def profile_theorem2_corpus() -> dict[str, object]:
         "k_min_size_distribution": dict(sorted(k_min_sizes.items())),
         "nonempty_k_fork_count": nonempty_fork,
         "strict_savings_count": strict_savings,
-        "strict_savings_among_nonempty_fork_pct": round(100.0 * strict_savings / max(1, nonempty_fork), 2),
+        "strict_savings_overall_pct": round(100.0 * strict_savings / len(samples), 2),
+        "strict_savings_among_nonempty_fork_pct": round(
+            100.0 * strict_savings / max(1, nonempty_fork), 2
+        ),
         "baseline_imprecise_frameworks": imprecise_baseline,
         "baseline_imprecise_frameworks_pct": round(100.0 * imprecise_baseline / len(samples), 2),
-        "baseline_lost_decidable_labels_pct": round(100.0 * total_lost_undec / max(1, total_decidable), 2),
+        "baseline_lost_decidable_labels_pct": round(
+            100.0 * total_lost_undec / max(1, total_decidable), 2
+        ),
+    }
+
+
+def _stats(xs: list[float]) -> dict[str, float]:
+    return {
+        "median_ms": round(statistics.median(xs), 3),
+        "mean_ms": round(statistics.mean(xs), 3),
+        "max_ms": round(max(xs), 3),
+    }
+
+
+def bench_head_to_head(seed: int, count: int, reps: int) -> dict[str, object]:
+    """Compare all 7 baselines on 80 seeded 3-hub Boolean reconvergent frameworks."""
+    rng = random.Random(seed)
+    metrics: dict[str, list[float]] = {
+        k: []
+        for k in (
+            "per_hub",
+            "k_min",
+            "k_fork",
+            "oracle",
+            "sat_full",
+            "sat_full_encode",
+            "sat_full_solve",
+            "sat_target",
+            "clique_sat_full",
+            "clique_sat_encode",
+            "clique_sat_solve",
+            "clique_sat_target",
+            "clique_enum",
+        )
+    }
+    lost_labels = 0
+    decidable_labels = 0
+    kmin_worlds: list[int] = []
+    kfork_worlds: list[int] = []
+    oracle_resolutions: list[int] = []
+
+    for idx in range(count):
+        fw = make_mixed_reconvergent_sample(rng, n_hubs=3)
+        ms_base, base = _median_ms(reps, evaluate, fw)
+        kf = compute_fork_set(fw, base)
+        km = compute_min_conditioning_set(fw, base)
+        ms_km, r_km = _median_ms(reps, evaluate_conditioned, fw, km)
+        ms_kf, r_kf = _median_ms(reps, evaluate_conditioned, fw, kf)
+        ms_or, r_or = _median_ms(reps, evaluate_oracle, fw)
+
+        # Direct DeCAF SAT (encode + solve split)
+        enc_d, slv_d = [], []
+        r_sf: dict[str, Label] = {}
+        evaluate_sat_split(fw)  # warm-up
+        for _ in range(reps):
+            e_ms, s_ms, r_sf = evaluate_sat_split(fw)
+            enc_d.append(e_ms)
+            slv_d.append(s_ms)
+        ms_so, _ = _median_ms(reps, evaluate_sat, fw, target="y")
+
+        # Competitive SAT-based pure-Dung clique solver (encode + solve split)
+        enc_c, slv_c = [], []
+        r_cs: dict[str, Label] = {}
+        evaluate_clique_sat_split(fw)  # warm-up
+        for _ in range(reps):
+            e_ms, s_ms, r_cs = evaluate_clique_sat_split(fw)
+            enc_c.append(e_ms)
+            slv_c.append(s_ms)
+        ms_cst, _ = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f, target="y")[2])
+
+        # Verify 100% agreement across ALL exact solvers (including display_labels == Clique-SAT!)
+        assert r_km.labels == r_kf.labels == r_or.labels == r_sf
+        assert r_km.display_labels == r_cs
+
+        metrics["per_hub"].append(ms_base)
+        metrics["k_min"].append(ms_km)
+        metrics["k_fork"].append(ms_kf)
+        metrics["oracle"].append(ms_or)
+        metrics["sat_full_encode"].append(statistics.median(enc_d))
+        metrics["sat_full_solve"].append(statistics.median(slv_d))
+        metrics["sat_full"].append(statistics.median(e + s for e, s in zip(enc_d, slv_d, strict=True)))
+        metrics["sat_target"].append(ms_so)
+        metrics["clique_sat_encode"].append(statistics.median(enc_c))
+        metrics["clique_sat_solve"].append(statistics.median(slv_c))
+        metrics["clique_sat_full"].append(
+            statistics.median(e + s for e, s in zip(enc_c, slv_c, strict=True))
+        )
+        metrics["clique_sat_target"].append(ms_cst)
+        kmin_worlds.append(r_km.world_count)
+        kfork_worlds.append(r_kf.world_count)
+        oracle_resolutions.append(r_or.resolution_count)
+
+        for a, lbl in r_km.labels.items():
+            if lbl is not UNDEC:
+                decidable_labels += 1
+                if base.labels[a] is UNDEC:
+                    lost_labels += 1
+
+        if idx < 20:
+            encoded = clique_encode_boolean(fw)
+            t0 = time.perf_counter()
+            cl_labels = sceptical_preferred(encoded)
+            metrics["clique_enum"].append((time.perf_counter() - t0) * 1000.0)
+            assert {a: cl_labels[a] for a in fw.arguments} == r_km.display_labels
+
+    return {
+        "count": count,
+        "matched_subset_count": 20,
+        "per_hub": _stats(metrics["per_hub"]),
+        "per_hub_lost_decidable_pct": round(100.0 * lost_labels / max(1, decidable_labels), 2),
+        "k_min": {**_stats(metrics["k_min"]), "mean_worlds": round(statistics.mean(kmin_worlds), 2)},
+        "k_fork": {**_stats(metrics["k_fork"]), "mean_worlds": round(statistics.mean(kfork_worlds), 2)},
+        "oracle": {
+            **_stats(metrics["oracle"]),
+            "mean_resolutions": round(statistics.mean(oracle_resolutions), 2),
+        },
+        "sat_full": {
+            **_stats(metrics["sat_full"]),
+            "median_encode_ms": round(statistics.median(metrics["sat_full_encode"]), 3),
+            "median_solve_ms": round(statistics.median(metrics["sat_full_solve"]), 3),
+        },
+        "sat_target": _stats(metrics["sat_target"]),
+        "clique_sat_full": {
+            **_stats(metrics["clique_sat_full"]),
+            "median_encode_ms": round(statistics.median(metrics["clique_sat_encode"]), 3),
+            "median_solve_ms": round(statistics.median(metrics["clique_sat_solve"]), 3),
+        },
+        "clique_sat_target": _stats(metrics["clique_sat_target"]),
+        "matched_n20": {
+            "k_min": _stats(metrics["k_min"][:20]),
+            "sat_full": _stats(metrics["sat_full"][:20]),
+            "clique_sat_full": _stats(metrics["clique_sat_full"][:20]),
+            "clique_enum": _stats(metrics["clique_enum"]),
+        },
     }
 
 
@@ -633,35 +888,38 @@ class SerialRow:
     k_min_ms: float
     sat_full_ms: float
     sat_target_ms: float
+    clique_sat_full_ms: float
     speedup_kmin_over_kfork: float
 
 
-def bench_serial_fork_feeders() -> list[dict[str, object]]:
+def bench_serial_fork_feeders(reps: int) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for m in (1, 2, 4, 6, 8, 10):
         fw = make_serial_fork_feeder(m, arity=2)
         base = evaluate(fw)
         kf = compute_fork_set(fw, base)
         km = compute_min_conditioning_set(fw, base)
-        t_kmin, r_kmin = _time_ms(evaluate_conditioned, fw, km)
-        t_kfork, r_kfork = _time_ms(evaluate_conditioned, fw, kf)
-        assert r_kmin.labels == r_kfork.labels  # type: ignore[attr-defined]
-        assert r_kmin.labels["y"] is OUT  # type: ignore[attr-defined]
-        t_sat_full, r_sat = _time_ms(evaluate_sat, fw)
-        assert r_sat == r_kmin.labels  # type: ignore[attr-defined]
-        t_sat_one, _ = _time_ms(evaluate_sat, fw, target="y")
+        t_kmin, r_kmin = _median_ms(reps, evaluate_conditioned, fw, km)
+        t_kfork, r_kfork = _median_ms(reps, evaluate_conditioned, fw, kf)
+        assert r_kmin.labels == r_kfork.labels and r_kmin.labels["y"] is OUT
+        t_sat_full, r_sat = _median_ms(reps, evaluate_sat, fw)
+        assert r_sat == r_kmin.labels
+        t_sat_one, _ = _median_ms(reps, evaluate_sat, fw, target="y")
+        t_csat, r_csat = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f)[2])
+        assert r_csat == r_kmin.display_labels
         rows.append(
             asdict(
                 SerialRow(
                     chain_len=m,
                     k_fork_size=len(kf),
                     k_min_size=len(km),
-                    k_fork_worlds=r_kfork.world_count,  # type: ignore[attr-defined]
-                    k_min_worlds=r_kmin.world_count,  # type: ignore[attr-defined]
+                    k_fork_worlds=r_kfork.world_count,
+                    k_min_worlds=r_kmin.world_count,
                     k_fork_ms=round(t_kfork, 3),
                     k_min_ms=round(t_kmin, 3),
                     sat_full_ms=round(t_sat_full, 3),
                     sat_target_ms=round(t_sat_one, 3),
+                    clique_sat_full_ms=round(t_csat, 3),
                     speedup_kmin_over_kfork=round(t_kfork / max(t_kmin, 1e-6), 1),
                 )
             )
@@ -669,16 +927,18 @@ def bench_serial_fork_feeders() -> list[dict[str, object]]:
     return rows
 
 
-def bench_read_once_ktt() -> list[dict[str, object]]:
+def bench_read_once_ktt(reps: int) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for t in (4, 8, 12, 16, 20):
         fw = make_read_once_ktt(t)
-        t_eval, res = _time_ms(evaluate, fw)
-        assert is_read_once(fw, res)  # type: ignore[arg-type]
-        assert compute_min_conditioning_set(fw, res) == frozenset()  # type: ignore[arg-type]
-        t_sat_full, r_sat = _time_ms(evaluate_sat, fw)
-        assert r_sat == res.labels  # type: ignore[attr-defined]
-        t_sat_one, _ = _time_ms(evaluate_sat, fw, target="tree0")
+        t_eval, res = _median_ms(reps, evaluate, fw)
+        assert is_read_once(fw, res)
+        assert compute_min_conditioning_set(fw, res) == frozenset()
+        t_sat_full, r_sat = _median_ms(reps, evaluate_sat, fw)
+        assert r_sat == res.labels
+        t_sat_one, _ = _median_ms(reps, evaluate_sat, fw, target="tree0")
+        t_csat, r_csat = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f)[2])
+        assert r_csat == res.display_labels
         rows.append(
             {
                 "t": t,
@@ -689,12 +949,13 @@ def bench_read_once_ktt() -> list[dict[str, object]]:
                 "per_hub_exact_ms": round(t_eval, 3),
                 "sat_full_ms": round(t_sat_full, 3),
                 "sat_target_ms": round(t_sat_one, 3),
+                "clique_sat_full_ms": round(t_csat, 3),
             }
         )
     return rows
 
 
-def bench_diamonds_and_budget() -> dict[str, object]:
+def bench_diamonds_and_budget(reps: int) -> dict[str, object]:
     scaling: list[dict[str, object]] = []
     for c in (2, 4, 6, 8, 10):
         for pruning in (False, True):
@@ -702,10 +963,12 @@ def bench_diamonds_and_budget() -> dict[str, object]:
             base = evaluate(fw)
             km = compute_min_conditioning_set(fw, base)
             cand_bound = prod(len(base.hub_states[h].worlds) for h in km)
-            t_kmin, res = _time_ms(evaluate_conditioned, fw, km)
-            t_sat_full, r_sat = _time_ms(evaluate_sat, fw)
-            assert r_sat == res.labels  # type: ignore[attr-defined]
-            t_sat_one, _ = _time_ms(evaluate_sat, fw, target=f"y{c - 1}")
+            t_kmin, res = _median_ms(reps, evaluate_conditioned, fw, km)
+            t_sat_full, r_sat = _median_ms(reps, evaluate_sat, fw)
+            assert r_sat == res.labels
+            t_sat_one, _ = _median_ms(reps, evaluate_sat, fw, target=f"y{c - 1}")
+            t_csat, r_csat = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f)[2])
+            assert r_csat == res.display_labels
             scaling.append(
                 {
                     "c": c,
@@ -713,27 +976,27 @@ def bench_diamonds_and_budget() -> dict[str, object]:
                     "pruning": pruning,
                     "k_min_size": len(km),
                     "candidate_bound": cand_bound,
-                    "admissible_worlds": res.world_count,  # type: ignore[attr-defined]
+                    "admissible_worlds": res.world_count,
                     "k_min_ms": round(t_kmin, 3),
                     "sat_full_ms": round(t_sat_full, 3),
                     "sat_target_ms": round(t_sat_one, 3),
+                    "clique_sat_full_ms": round(t_csat, 3),
                 }
             )
 
-    # Pass-budget anytime precision curve on 8 independent/coupled diamonds (c=8, k=2)
     fw_b = make_reconvergent_diamonds(8, k=2, upstream_pruning=False)
     exact_b = evaluate_conditioned(fw_b)
     decidable_targets = [f"y{i}" for i in range(8)]
     assert all(exact_b.labels[y] is OUT for y in decidable_targets)
     budget_curve: list[dict[str, object]] = []
     for limit in (0, 2, 4, 8, 16, 32, 64, 128, 256):
-        t_ms, capped = _time_ms(evaluate_conditioned, fw_b, max_worlds=limit)
-        recovered = sum(capped.labels[y] is OUT for y in decidable_targets)  # type: ignore[attr-defined]
+        t_ms, capped = _median_ms(reps, evaluate_conditioned, fw_b, max_worlds=limit)
+        recovered = sum(capped.labels[y] is OUT for y in decidable_targets)
         budget_curve.append(
             {
                 "max_worlds": limit,
-                "used_hubs": len(capped.conditioning_set),  # type: ignore[attr-defined]
-                "worlds": capped.world_count,  # type: ignore[attr-defined]
+                "used_hubs": len(capped.conditioning_set),
+                "worlds": capped.world_count,
                 "targets_decided": recovered,
                 "targets_total": len(decidable_targets),
                 "ms": round(t_ms, 3),
@@ -742,94 +1005,72 @@ def bench_diamonds_and_budget() -> dict[str, object]:
     return {"scaling": scaling, "budget_curve": budget_curve}
 
 
-def bench_head_to_head(seed: int, count: int = 80) -> dict[str, object]:
-    """Compare all 6 baselines on seeded mixed Boolean reconvergent frameworks."""
-    rng = random.Random(seed)
-    t_per_hub: list[float] = []
-    t_kmin: list[float] = []
-    t_kfork: list[float] = []
-    t_oracle: list[float] = []
-    t_sat_full: list[float] = []
-    t_sat_one: list[float] = []
-    t_clique: list[float] = []
-    clique_count = 0
-    lost_labels = 0
-    decidable_labels = 0
-    kmin_worlds: list[int] = []
-    kfork_worlds: list[int] = []
-    oracle_resolutions: list[int] = []
+def bench_clinical_scenarios(reps: int) -> list[dict[str, object]]:
+    """Measure conditioning complexity and matched runtimes on 8 stylised clinical scenarios."""
+    rows: list[dict[str, object]] = []
+    for sc in all_clinical_scenarios():
+        fw = sc.framework
+        t_base, base = _median_ms(reps, evaluate, fw)
+        kf = compute_fork_set(fw, base)
+        km = compute_min_conditioning_set(fw, base)
+        t_kmin, r_kmin = _median_ms(reps, evaluate_conditioned, fw, km)
+        t_kfork, r_kfork = _median_ms(reps, evaluate_conditioned, fw, kf)
+        assert r_kmin.labels == r_kfork.labels
+        oracle = evaluate_oracle(fw)
+        assert r_kmin.labels == oracle.labels
 
-    for _ in range(count):
-        fw = make_mixed_reconvergent_sample(rng, n_hubs=3)
-        ms_base, base = _time_ms(evaluate, fw)
-        kf = compute_fork_set(fw, base)  # type: ignore[arg-type]
-        km = compute_min_conditioning_set(fw, base)  # type: ignore[arg-type]
-        ms_km, r_km = _time_ms(evaluate_conditioned, fw, km)
-        ms_kf, r_kf = _time_ms(evaluate_conditioned, fw, kf)
-        ms_or, r_or = _time_ms(evaluate_oracle, fw)
-        ms_sf, r_sf = _time_ms(evaluate_sat, fw)
-        ms_so, _ = _time_ms(evaluate_sat, fw, target="y")
+        lost = sum(
+            1 for a, lbl in r_kmin.labels.items() if lbl is not UNDEC and base.labels[a] is UNDEC
+        )
+        has_wsum = any(g.template is DependencyTemplate.WSUM for g in fw.gates)
+        sat_full_ms: float | None = None
+        if not has_wsum:
+            t_sf, r_sf = _median_ms(reps, evaluate_sat, fw)
+            assert r_sf == r_kmin.labels
+            sat_full_ms = round(t_sf, 3)
 
-        assert r_km.labels == r_kf.labels == r_or.labels == r_sf  # type: ignore[attr-defined]
-        t_per_hub.append(ms_base)
-        t_kmin.append(ms_km)
-        t_kfork.append(ms_kf)
-        t_oracle.append(ms_or)
-        t_sat_full.append(ms_sf)
-        t_sat_one.append(ms_so)
-        kmin_worlds.append(r_km.world_count)  # type: ignore[attr-defined]
-        kfork_worlds.append(r_kf.world_count)  # type: ignore[attr-defined]
-        oracle_resolutions.append(r_or.resolution_count)  # type: ignore[attr-defined]
+        clique_sat_ms: float | None = None
+        if sc.boolean_only:
+            t_cs, r_cs = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f)[2])
+            assert r_cs == r_kmin.display_labels
+            clique_sat_ms = round(t_cs, 3)
 
-        for a, lbl in r_km.labels.items():  # type: ignore[attr-defined]
-            if lbl is not UNDEC:
-                decidable_labels += 1
-                if base.labels[a] is UNDEC:  # type: ignore[attr-defined]
-                    lost_labels += 1
-
-        # Whole-graph preferred solver on first 20 instances (exponential in gadget size)
-        if clique_count < 20:
-            encoded = clique_encode_boolean(fw)
-            ms_cl, cl_labels = _time_ms(sceptical_preferred, encoded)
-            assert cl_labels["y"] == r_km.labels["y"]  # type: ignore[index,attr-defined]
-            t_clique.append(ms_cl)
-            clique_count += 1
-
-    def _stats(xs: list[float]) -> dict[str, float]:
-        return {
-            "median_ms": round(statistics.median(xs), 3),
-            "mean_ms": round(statistics.mean(xs), 3),
-            "max_ms": round(max(xs), 3),
-        }
-
-    return {
-        "count": count,
-        "clique_subset_count": clique_count,
-        "per_hub": _stats(t_per_hub),
-        "per_hub_lost_decidable_pct": round(100.0 * lost_labels / max(1, decidable_labels), 2),
-        "k_min": {**_stats(t_kmin), "mean_worlds": round(statistics.mean(kmin_worlds), 2)},
-        "k_fork": {**_stats(t_kfork), "mean_worlds": round(statistics.mean(kfork_worlds), 2)},
-        "oracle": {**_stats(t_oracle), "mean_resolutions": round(statistics.mean(oracle_resolutions), 2)},
-        "sat_full": _stats(t_sat_full),
-        "sat_target": _stats(t_sat_one),
-        "clique_preferred": _stats(t_clique),
-    }
+        rows.append(
+            {
+                "scenario": sc.name,
+                "arguments": len(fw.arguments),
+                "hubs": len(fw.hubs),
+                "gates": len(fw.gates),
+                "k_fork_size": len(kf),
+                "k_min_size": len(km),
+                "worlds": r_kmin.world_count,
+                "resolutions": oracle.resolution_count,
+                "per_hub_lost_labels": lost,
+                "per_hub_ms": round(t_base, 3),
+                "k_min_ms": round(t_kmin, 3),
+                "sat_full_ms": sat_full_ms,
+                "clique_sat_ms": clique_sat_ms,
+            }
+        )
+    return rows
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run DeCAF benchmarks.")
     parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--reps", type=int, default=5)
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
     results = {
         "seed": args.seed,
-        "python_version": sys.version.split()[0],
+        "environment": environment_info(args.reps),
         "corpus_profile": profile_theorem2_corpus(),
-        "head_to_head": bench_head_to_head(args.seed, count=80),
-        "serial_fork_feeders": bench_serial_fork_feeders(),
-        "read_once_ktt": bench_read_once_ktt(),
-        "diamonds": bench_diamonds_and_budget(),
+        "head_to_head": bench_head_to_head(args.seed, count=80, reps=args.reps),
+        "serial_fork_feeders": bench_serial_fork_feeders(args.reps),
+        "read_once_ktt": bench_read_once_ktt(args.reps),
+        "diamonds": bench_diamonds_and_budget(args.reps),
+        "clinical_scenarios": bench_clinical_scenarios(args.reps),
     }
     payload = json.dumps(results, indent=2)
     if args.output is not None:

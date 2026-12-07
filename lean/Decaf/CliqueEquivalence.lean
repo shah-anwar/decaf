@@ -1818,5 +1818,350 @@ theorem theorem3_three_valued {n : Nat} {F : Framework n}
   obtain ⟨hi, ho⟩ := theorem3_clique_preferred_equivalence hF hE hB u
   rw [propext hi, propext ho]
 
+namespace Clique
+
+variable {n : Nat} {F : Framework n}
+
+/-- When a hub's exhaustiveness argument is rejected under `σ`, choosing `none`
+(`⊥`) is admissible and preserves the whole upstream prefix. -/
+theorem switch_to_none (σ : F.JointChoiceResolution) {h : Fin n}
+    {hub : HubNode F.arity h} (hh : F.node h = .hub hub) {e : Prior h}
+    (he : hub.exhaustive = some e)
+    (hout : F.resolvedAt σ.toAssignment e.val 0 = false) :
+    ∃ τ : F.JointChoiceResolution, τ.choice h = none ∧
+      ∀ u, u.val < h.val → F.AgreesAt σ.toAssignment τ.toAssignment u := by
+  classical
+  let seed := F.put σ.toAssignment h none (σ.orientation h) (σ.undefinedValue h)
+  let lock (v : Fin n) := v.val ≤ h.val
+  let b := F.completion seed lock
+  have ha (u : Fin n) (hu : u.val < h.val) : F.AgreesAt σ.toAssignment b u := by
+    have hn : h ≠ u := fun heq => by rw [← heq] at hu; omega
+    obtain ⟨h₁, h₂, h₃⟩ := F.put_other (a := σ.toAssignment)
+      (c := none) (r := σ.orientation h) (d := σ.undefinedValue h) hn
+    obtain ⟨e₁, e₂, e₃⟩ := F.completion_locked (seed := seed) (locked := lock) (Nat.le_of_lt hu)
+    exact ⟨h₁.trans e₁, h₂.trans e₂, h₃.trans e₃⟩
+  have hch : b.choice h = none :=
+    (F.completion_locked (seed := seed) (locked := lock) (Nat.le_refl _)).1.symm.trans F.put_at.1
+  have hv (u : Fin n) : F.allows b u (b.choice u) := by
+    by_cases hu : u.val < h.val
+    · rw [← (ha u hu).1]
+      exact (F.allows_prefix (fun s hs => ha s (Nat.lt_trans hs hu))).mp (σ.valid u)
+    · by_cases hEq : u = h
+      · subst u
+        rw [hch]
+        apply (F.allows_prefix (a := σ.toAssignment) (b := b) ha).mp
+        simp only [Framework.allows, hh, Hub.All, he, Option.elim_some]
+        exact Or.inr hout
+      · have hn : ¬ lock u := by
+          have ht : u.val ≠ h.val := fun h => hEq (Fin.ext h)
+          change ¬ u.val ≤ h.val
+          omega
+        exact F.completion_open hn
+  exact ⟨⟨b, hv⟩, hch, ha⟩
+
+private theorem hub_incoming_is_tree (hF : WellFormed F) {h : Fin n}
+    {hub : HubNode F.arity h} (hh : F.node h = .hub hub) {p : Prior h}
+    (hp : p ∈ (F.node h).incoming) : ∃ t : TreeNode F.arity p.val, F.node p.val = .tree t := by
+  obtain ⟨idx, hidx⟩ := List.get_of_mem hp
+  have hc := hF.crosses h idx
+  have hhub : F.isHub h = true := by simp [Framework.isHub, hh, Node.isHub]
+  have htail : F.tail idx = p.val := congrArg Subtype.val hidx
+  rw [hhub, htail] at hc
+  cases ht : F.node p.val with
+  | tree t => exact ⟨t, rfl⟩
+  | hub _ => simp [Framework.isHub, ht, Node.isHub] at hc
+
+private noncomputable def rootArgument (hF : WellFormed F) {h : Fin n}
+    {hub : HubNode F.arity h} (hh : F.node h = .hub hub) {p : Prior h}
+    (hp : p ∈ (F.node h).incoming) : F.Argument := by
+  classical
+  let t := Classical.choose (hub_incoming_is_tree hF hh hp)
+  have ht : F.node p.val = .tree t := Classical.choose_spec (hub_incoming_is_tree hF hh hp)
+  have hloc := hF.localRules p.val
+  unfold Framework.LocalWellFormed at hloc
+  rw [ht] at hloc
+  refine ⟨p.val, t, ht, t.tree.root, ?_⟩
+  rw [hloc.2.2.2]
+  decide
+
+private theorem resLabel_rootArgument (hF : WellFormed F) {h : Fin n}
+    {hub : HubNode F.arity h} (hh : F.node h = .hub hub) {p : Prior h}
+    (hp : p ∈ (F.node h).incoming) (σ : F.JointChoiceResolution) :
+    F.resLabel σ (rootArgument hF hh hp) = F.resolvedAt σ.toAssignment p.val 0 := rfl
+
+private theorem option_mem_incoming {h : Fin n} {hub : HubNode F.arity h}
+    (hh : F.node h = .hub hub) (y : Fin (F.arity h)) :
+    hub.options y ∈ (F.node h).incoming := by
+  rw [hh]
+  exact List.mem_append_left _ (List.mem_map.mpr ⟨y, List.mem_finRange _, rfl⟩)
+
+private theorem exhaustive_mem_incoming {h : Fin n} {hub : HubNode F.arity h}
+    (hh : F.node h = .hub hub) {e : Prior h} (he : hub.exhaustive = some e) :
+    e ∈ (F.node h).incoming := by
+  rw [hh]
+  exact List.mem_append_right _ (by simp [he])
+
+private theorem conditioned_eq_in_iff (hF : WellFormed F) {K : F.HubSet}
+    (hK : IsConditioningSet F K) (u : F.Argument) :
+    F.conditionedLabel K u = .in_ ↔ ∀ σ : F.JointChoiceResolution, F.resLabel σ u = true := by
+  constructor
+  · intro h σ
+    cases hb : F.resLabel σ u with
+    | true => rfl
+    | false =>
+      have hin := (theorem2_exact hF hK u false).mpr ⟨σ, hb⟩
+      rw [h] at hin
+      cases hin
+  · intro h
+    cases hl : F.conditionedLabel K u with
+    | in_ => rfl
+    | out =>
+      obtain ⟨σ, hσ⟩ := (theorem2_exact hF hK u false).mp (by rw [hl]; rfl)
+      have := h σ
+      rw [hσ] at this
+      cases this
+    | undec =>
+      obtain ⟨σ, hσ⟩ := (theorem2_exact hF hK u false).mp (by rw [hl]; trivial)
+      have := h σ
+      rw [hσ] at this
+      cases this
+
+private theorem conditioned_eq_out_iff (hF : WellFormed F) {K : F.HubSet}
+    (hK : IsConditioningSet F K) (u : F.Argument) :
+    F.conditionedLabel K u = .out ↔ ∀ σ : F.JointChoiceResolution, F.resLabel σ u = false := by
+  constructor
+  · intro h σ
+    cases hb : F.resLabel σ u with
+    | false => rfl
+    | true =>
+      have hin := (theorem2_exact hF hK u true).mpr ⟨σ, hb⟩
+      rw [h] at hin
+      cases hin
+  · intro h
+    cases hl : F.conditionedLabel K u with
+    | out => rfl
+    | in_ =>
+      obtain ⟨σ, hσ⟩ := (theorem2_exact hF hK u true).mp (by rw [hl]; rfl)
+      have := h σ
+      rw [hσ] at this
+      cases this
+    | undec =>
+      obtain ⟨σ, hσ⟩ := (theorem2_exact hF hK u true).mp (by rw [hl]; trivial)
+      have := h σ
+      rw [hσ] at this
+      cases this
+
+private theorem resLabel_eq_resolvedAt (σ : F.JointChoiceResolution) (u : F.Argument) :
+    F.resLabel σ u = F.resolvedAt σ.toAssignment u.vertex u.index.val := rfl
+
+end Clique
+
+/-- The `Ex(H)`-guarded hub-committed display label computed from `conditionedLabel K`.
+For non-options it coincides with `conditionedLabel K`; for an option `x` of hub `h` it is
+`out` when `x` is internally `out`, `in` when `x` is the unique non-`out` clean option and
+exhaustiveness holds, and `undec` otherwise. -/
+noncomputable def displayLabel {n : Nat} (F : Framework n) (hF : WellFormed F)
+    (K : F.HubSet) (u : F.Argument) : Label :=
+  @ite _ (Clique.IsOption F u.vertex u.index.val) (Classical.propDecidable _)
+    (scepticalLabel
+      (∃ (h : Fin n) (hub : HubNode F.arity h) (hh : F.node h = .hub hub) (x : Fin (F.arity h)),
+        (hub.options x).val = u.vertex ∧
+        F.conditionedLabel K u = .in_ ∧
+        (∀ e (he : hub.exhaustive = some e),
+          F.conditionedLabel K (Clique.rootArgument hF hh (Clique.exhaustive_mem_incoming hh he)) = .in_) ∧
+        (∀ y : Fin (F.arity h), y ≠ x →
+          F.conditionedLabel K (Clique.rootArgument hF hh (Clique.option_mem_incoming hh y)) = .out))
+      (F.conditionedLabel K u = .out))
+    (F.conditionedLabel K u)
+
+/-- Corollary 2: For any conditioning set `K`, the `Ex(H)`-guarded display rule on
+`conditionedLabel K` recovers exact three-valued sceptical selection for every option. -/
+theorem display_exact_selection {n : Nat} {F : Framework n} (hF : WellFormed F)
+    {K : F.HubSet} (hK : IsConditioningSet F K) (u : F.Argument)
+    {h : Fin n} {x : Fin (F.arity h)} (hr : u.index.val = 0) (hx : Clique.OptionOf F u.vertex h x) :
+    (displayLabel F hF K u = .in_ ↔ ∀ σ : F.JointChoiceResolution, σ.choice h = some x) ∧
+    (displayLabel F hF K u = .out ↔ ∀ σ : F.JointChoiceResolution, σ.choice h ≠ some x) := by
+  have hop : Clique.IsOption F u.vertex u.index.val := ⟨hr, h, x, hx⟩
+  obtain ⟨hub, hh, heq⟩ := hx
+  have hOut : F.conditionedLabel K u = .out ↔ ∀ σ : F.JointChoiceResolution, σ.choice h ≠ some x := by
+    rw [Clique.conditioned_eq_out_iff hF hK]
+    constructor
+    · intro hall σ hch
+      have hin := Clique.selected_internally_in ⟨hub, hh, heq⟩ hch
+      have hf := hall σ
+      rw [Clique.resLabel_eq_resolvedAt, hr] at hf
+      rw [hf] at hin
+      cases hin
+    · intro hall σ
+      cases hb : F.resLabel σ u with
+      | false => rfl
+      | true =>
+        have ht : F.resolvedAt σ.toAssignment u.vertex 0 = true := by
+          rwa [Clique.resLabel_eq_resolvedAt, hr] at hb
+        obtain ⟨τ, hτ, _⟩ := Clique.switch_to_option σ ⟨hub, hh, heq⟩ ht
+        exact absurd hτ (hall τ)
+  have hIn : (∃ (h' : Fin n) (hub' : HubNode F.arity h') (hh' : F.node h' = .hub hub')
+      (x' : Fin (F.arity h')),
+      (hub'.options x').val = u.vertex ∧
+      F.conditionedLabel K u = .in_ ∧
+      (∀ e (he : hub'.exhaustive = some e),
+        F.conditionedLabel K (Clique.rootArgument hF hh' (Clique.exhaustive_mem_incoming hh' he)) = .in_) ∧
+      (∀ y : Fin (F.arity h'), y ≠ x' →
+        F.conditionedLabel K (Clique.rootArgument hF hh' (Clique.option_mem_incoming hh' y)) = .out)) ↔
+      ∀ σ : F.JointChoiceResolution, σ.choice h = some x := by
+    constructor
+    · rintro ⟨h', hub', hh', x', heq', huIn, heIn, hyOut⟩ σ
+      obtain ⟨rfl, rfl⟩ := Clique.option_unique hF ⟨hub, hh, heq⟩ ⟨hub', hh', heq'⟩
+      have hhubEq : hub' = hub := by rw [hh] at hh'; cases hh'; rfl
+      cases hhubEq
+      have huT : F.resolvedAt σ.toAssignment (hub.options x).val 0 = true := by
+        have := (Clique.conditioned_eq_in_iff hF hK u).mp huIn σ
+        rwa [Clique.resLabel_eq_resolvedAt, hr, ← heq] at this
+      have hval := σ.valid h
+      simp only [Framework.allows, hh, Hub.All] at hval
+      cases hch : σ.choice h with
+      | none =>
+        rw [hch] at hval
+        dsimp only at hval
+        rcases hval with hno | heps
+        · have hx0 := hno x
+          rw [huT] at hx0
+          cases hx0
+        · cases hex : hub.exhaustive with
+          | none => simp [hex] at heps
+          | some e =>
+            simp only [hex, Option.elim_some] at heps
+            have heT := (Clique.conditioned_eq_in_iff hF hK _).mp (heIn e hex) σ
+            rw [Clique.resLabel_rootArgument] at heT
+            rw [heT] at heps
+            cases heps
+      | some y =>
+        rw [hch] at hval
+        dsimp only at hval
+        by_cases hyx : y = x
+        · exact congrArg some hyx
+        · have hyF := (Clique.conditioned_eq_out_iff hF hK _).mp (hyOut y hyx) σ
+          rw [Clique.resLabel_rootArgument] at hyF
+          rw [hyF] at hval
+          cases hval
+    · intro hall
+      refine ⟨h, hub, hh, x, heq, ?_, ?_, ?_⟩
+      · rw [Clique.conditioned_eq_in_iff hF hK]
+        intro σ
+        rw [Clique.resLabel_eq_resolvedAt, hr]
+        exact Clique.selected_internally_in ⟨hub, hh, heq⟩ (hall σ)
+      · intro e he
+        rw [Clique.conditioned_eq_in_iff hF hK]
+        intro σ
+        rw [Clique.resLabel_rootArgument]
+        cases hb : F.resolvedAt σ.toAssignment e.val 0 with
+        | true => rfl
+        | false =>
+          obtain ⟨τ, hτ, _⟩ := Clique.switch_to_none σ hh he hb
+          have := hall τ
+          rw [hτ] at this
+          cases this
+      · intro y hyx
+        rw [Clique.conditioned_eq_out_iff hF hK]
+        intro σ
+        rw [Clique.resLabel_rootArgument]
+        cases hb : F.resolvedAt σ.toAssignment (hub.options y).val 0 with
+        | false => rfl
+        | true =>
+          obtain ⟨τ, hτ, _⟩ := Clique.switch_to_option σ ⟨hub, hh, rfl⟩ hb
+          have := hall τ
+          rw [hτ] at this
+          exact absurd (Option.some.inj this) hyx
+  have hNotBoth : ¬ ((∀ σ : F.JointChoiceResolution, σ.choice h = some x) ∧
+      (∀ σ : F.JointChoiceResolution, σ.choice h ≠ some x)) := by
+    rintro ⟨h1, h2⟩
+    obtain ⟨σ⟩ := F.resolution_exists
+    exact h2 σ (h1 σ)
+  have hdisp : displayLabel F hF K u =
+      scepticalLabel (∀ σ : F.JointChoiceResolution, σ.choice h = some x)
+        (∀ σ : F.JointChoiceResolution, σ.choice h ≠ some x) := by
+    unfold displayLabel
+    rw [ite_eq_left hop, propext hIn, propext hOut]
+  rw [hdisp]
+  unfold scepticalLabel
+  constructor
+  · by_cases hi : ∀ σ : F.JointChoiceResolution, σ.choice h = some x
+    · rw [ite_eq_left hi]; exact ⟨fun _ => hi, fun _ => rfl⟩
+    · rw [ite_eq_right hi]
+      by_cases ho : ∀ σ : F.JointChoiceResolution, σ.choice h ≠ some x
+      · rw [ite_eq_left ho]; exact ⟨fun h => (nomatch h), fun h => absurd h hi⟩
+      · rw [ite_eq_right ho]; exact ⟨fun h => (nomatch h), fun h => absurd h hi⟩
+  · by_cases hi : ∀ σ : F.JointChoiceResolution, σ.choice h = some x
+    · have ho : ¬ ∀ σ : F.JointChoiceResolution, σ.choice h ≠ some x := fun h => hNotBoth ⟨hi, h⟩
+      rw [ite_eq_left hi]; exact ⟨fun h => (nomatch h), fun h => absurd h ho⟩
+    · rw [ite_eq_right hi]
+      by_cases ho : ∀ σ : F.JointChoiceResolution, σ.choice h ≠ some x
+      · rw [ite_eq_left ho]; exact ⟨fun _ => ho, fun _ => rfl⟩
+      · rw [ite_eq_right ho]; exact ⟨fun h => (nomatch h), fun h => absurd h ho⟩
+
+/-- Theorems 2 and 3 combined for EVERY original argument (both options and non-options):
+evaluating `displayLabel` from any conditioning set `K` (in particular `minConditioningSet F`
+or `emptySet` when read-once) computes the exact three-valued sceptical preferred label in
+`cliqueEncode F`. -/
+theorem theorem3_conditioned_all_arguments {n : Nat} {F : Framework n}
+    (hF : WellFormed F) (hE : Clique.UnattackedExhaustiveness F) (hB : Clique.BooleanGates F)
+    {K : F.HubSet} (hK : IsConditioningSet F K) (u : F.Argument) :
+    scepticalLabel (sceptPrefIn (cliqueEncode F) (Clique.original F u))
+      (sceptPrefOut (cliqueEncode F) (Clique.original F u)) =
+    displayLabel F hF K u := by
+  rw [theorem3_three_valued hF hE hB u]
+  by_cases hop : Clique.IsOption F u.vertex u.index.val
+  · obtain ⟨hr, h, x, hx⟩ := hop
+    obtain ⟨hi, ho⟩ := display_exact_selection hF hK u hr hx
+    have hRes : (∀ σ : F.JointChoiceResolution, Clique.ResolutionIn F σ u) ↔
+        (∀ σ : F.JointChoiceResolution, σ.choice h = some x) :=
+      forall_congr' fun σ => Clique.resolution_option hF hr hx
+    have hResN : (∀ σ : F.JointChoiceResolution, ¬ Clique.ResolutionIn F σ u) ↔
+        (∀ σ : F.JointChoiceResolution, σ.choice h ≠ some x) :=
+      forall_congr' fun σ => not_congr (Clique.resolution_option hF hr hx)
+    rw [propext hRes, propext hResN]
+    unfold scepticalLabel
+    cases hd : displayLabel F hF K u with
+    | in_ =>
+      rw [ite_eq_left (hi.mp hd)]
+    | out =>
+      have h2 := ho.mp hd
+      have h1 : ¬ ∀ σ : F.JointChoiceResolution, σ.choice h = some x := fun h' => by
+        have := hi.mpr h'; rw [hd] at this; cases this
+      rw [ite_eq_right h1, ite_eq_left h2]
+    | undec =>
+      have h1 : ¬ ∀ σ : F.JointChoiceResolution, σ.choice h = some x := fun h' => by
+        have := hi.mpr h'; rw [hd] at this; cases this
+      have h2 : ¬ ∀ σ : F.JointChoiceResolution, σ.choice h ≠ some x := fun h' => by
+        have := ho.mpr h'; rw [hd] at this; cases this
+      rw [ite_eq_right h1, ite_eq_right h2]
+  · unfold displayLabel
+    rw [ite_eq_right hop]
+    have hIn : (∀ σ : F.JointChoiceResolution, Clique.ResolutionIn F σ u) ↔
+        F.conditionedLabel K u = .in_ := by
+      rw [Clique.conditioned_eq_in_iff hF hK]
+      exact forall_congr' fun σ => Clique.resolution_ordinary hop
+    have hOut : (∀ σ : F.JointChoiceResolution, ¬ Clique.ResolutionIn F σ u) ↔
+        F.conditionedLabel K u = .out := by
+      rw [Clique.conditioned_eq_out_iff hF hK]
+      exact forall_congr' fun σ => by
+        rw [Clique.resolution_ordinary hop, Bool.eq_false_iff]
+    rw [propext hIn, propext hOut]
+    unfold scepticalLabel
+    cases hc : F.conditionedLabel K u with
+    | in_ => rw [ite_eq_left rfl]
+    | out =>
+      rw [ite_eq_right (fun h => by cases h), ite_eq_left rfl]
+    | undec =>
+      rw [ite_eq_right (fun h => by cases h), ite_eq_right (fun h => by cases h)]
+
+theorem theorem3_minConditioningSet_all_arguments {n : Nat} {F : Framework n}
+    (hF : WellFormed F) (hE : Clique.UnattackedExhaustiveness F) (hB : Clique.BooleanGates F)
+    (u : F.Argument) :
+    scepticalLabel (sceptPrefIn (cliqueEncode F) (Clique.original F u))
+      (sceptPrefOut (cliqueEncode F) (Clique.original F u)) =
+    displayLabel F hF (minConditioningSet F) u :=
+  theorem3_conditioned_all_arguments hF hE hB (minConditioningSet_is_conditioning_set hF) u
+
 end Decaf
 

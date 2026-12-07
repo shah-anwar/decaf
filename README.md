@@ -15,17 +15,17 @@ The companion codebase implements and verifies the paper's core results:
 
 - **Soundness and exactness of forward split-point cutset conditioning** (Theorem 2): bottom-up evaluation is sound for any conditioning set $K$ (enabling an anytime pass-budget fallback), polynomial and exact on the read-once fragment ($K = \varnothing$), and exact in $\mathrm{FPT}(k+c)$ time whenever $K$ satisfies the forward split-point criterion.
 - **Unique least structural conditioning set $K_{\min}$** (Corollary 1): every well-formed DeCAF has a unique least structural conditioning set $K_{\min} \subseteq K_{\mathrm{fork}}$, computable in $O(|\mathcal{H}|\cdot N)$ time via `compute_min_conditioning_set` and used by default in `evaluate_conditioned`.
-- **Clique–preferred equivalence** (Theorem 3): for every well-formed DeCAF with unattacked exhaustiveness arguments and Boolean dependency gates ($\Delta_g \subseteq \mathcal{H}_{\mathrm{dep}}$), full three-valued sceptical acceptance over joint choice resolutions (with hub options read by selection) coincides pointwise with sceptical preferred acceptance of its pure-Dung clique encoding.
-- **Well-founded deterministic explanations** (Proposition 4): grounded justification ranks inside each extended reply tree eliminate circular explanations across mutual rebuts and explicitly separate all six causes of `UNDEC` labels.
+- **Clique–preferred equivalence and exact sceptical selection** (Theorem 3, Corollary 2): for every well-formed DeCAF with unattacked exhaustiveness arguments and Boolean dependency gates ($\Delta_g \subseteq \mathcal{H}_{\mathrm{dep}}$), full three-valued sceptical acceptance over joint choice resolutions (with hub options read by selection) coincides pointwise with sceptical preferred acceptance of its pure-Dung clique encoding; applying the $\mathrm{Ex}(H)$-guarded display rule to $\mathcal{L}_{K_{\min}}$ recovers exact sceptical selection on every hub option, extending exact polynomial / $\mathrm{FPT}(k+c)$ decision to every original argument $u \in A$.
+- **Well-founded deterministic explanations** (Proposition 4): grounded justification ranks inside each expanded extended reply tree eliminate circular explanations across mutual rebuts, distinguish exact conditioned runs from sound approximate partial-conditioning runs, and report all six causes of `UNDEC` labels.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
 | [`src/decaf/`](src/decaf/) | Pure-Python reference engine (Python $\ge 3.11$, standard library only at runtime, strict `mypy` and `ruff`). |
-| [`tests/`](tests/) | Paper examples (Figs. 1–4), directional reply-forest / move / explanation / display-label regression tests, differential fuzzing against brute-force oracles, and executable clique-encoding probes. |
-| [`benchmarks/`](benchmarks/run_benchmarks.py) | Reproducible corpus-profile and comparative runtime benchmarks (per-hub, $K_{\min}$, $K_{\mathrm{fork}}$, brute-force oracle, incremental PySAT CaDiCaL195, and clique preferred solver). |
-| [`lean/`](lean/README.md) | Pure Lean 4 (`v4.36.0`, standard library only, zero Mathlib) mechanisation of Theorem 2, $K_{\min}$, Theorem 3, and non-vacuity witnesses (`fig3`, `serialFork`, `rivalDepGate`). |
+| [`tests/`](tests/) | Paper examples (Figs. 1–4), directional reply-forest / move / explanation / exact-selection / Proposition 3(2) path-decomposition regression tests, differential fuzzing against brute-force oracles, and executable clique-encoding probes. |
+| [`benchmarks/`](benchmarks/run_benchmarks.py) | Reproducible corpus-profile, structured scaling, 8 stylised clinical guideline scenarios ([`clinical_scenarios.py`](benchmarks/clinical_scenarios.py)), and comparative runtime benchmarks (per-hub, $K_{\min}$, $K_{\mathrm{fork}}$, brute-force oracle, direct DeCAF-SAT and pure-Dung Clique-SAT on PySAT CaDiCaL195, and exhaustive clique preferred solver). |
+| [`lean/`](lean/README.md) | Pure Lean 4 (`v4.36.0`, standard library only, zero Mathlib; 6,541 lines across 13 modules) mechanisation of Theorem 2, $K_{\min}$, Theorem 3, Corollary 2 (`display_exact_selection`), and non-vacuity witnesses (`fig3`, `serialFork`, `rivalDepGate`). |
 
 ## Python reference engine
 
@@ -62,7 +62,7 @@ Key evaluation and history APIs:
 
 - `evaluate(framework)` runs the single-pass per-hub evaluator (exact on read-once frameworks; sound in general).
 - `evaluate_conditioned(framework, conditioning_set=..., max_worlds=..., trace=...)` runs forward split-point cutset conditioning, **defaulting to $K_{\min}$** (`compute_min_conditioning_set`; `compute_fork_set` is also exported). `budget_undec` flags undecided arguments in omitted cones that may become decided under additional conditioning.
-- `result.labels` holds internal labels; `result.display_labels` holds hub-committed labels guarded by $\mathrm{Ex}(H)$ (sound for sceptical selection). For weighted threshold gates, float inputs use their decimal spelling in the sum.
+- `result.labels` holds internal labels; `result.display_labels` holds hub-committed labels guarded by $\mathrm{Ex}(H)$ (sound in general, and exact for sceptical selection under any conditioning set such as $K_{\min}$). For weighted threshold gates, float inputs use their decimal spelling in the sum.
 - Dependency gates (`DEP_ALL`, `DEP_ANY`, `DEP_NONE`, `AT_LEAST`, `WSUM`) reference stable dependency-hub IDs ($\Delta_g \subseteq \mathcal{H}_{\mathrm{dep}}$), so 1-Hubs grow into rival hubs without rewiring.
 - `MoveEvent`, `apply_move`, `annotate_gate`, `to_dict`, `MoveEvent.from_dict`, and `replay(events, prefix=n)` support append-only serialisation and prefix replay.
 
@@ -79,7 +79,7 @@ For the comparative SAT and scaling benchmarks (install optional `python-sat`):
 
 ```bash
 python -m pip install -e ".[dev,bench]"
-python benchmarks/run_benchmarks.py --seed 2026
+python benchmarks/run_benchmarks.py --seed 2026 --reps 5
 ```
 
 ## Lean 4 mechanisation
@@ -93,12 +93,13 @@ lake env lean Decaf/MainTheorems.lean
 lake env leanchecker Decaf.MainTheorems
 ```
 
-Checked main theorems (all depending only on standard axioms `[propext, Classical.choice, Quot.sound]`):
+Checked main theorems (all 11 depending only on standard axioms `[propext, Classical.choice, Quot.sound]`):
 
 - `Decaf.theorem2_sound`, `Decaf.theorem2_exact`, `Decaf.read_once_exact`
 - `Decaf.forkSet_is_conditioning_set`, `Decaf.fork_set_exact`
 - `Decaf.minConditioningSet_is_conditioning_set`, `Decaf.minConditioningSet_subset`, `Decaf.minConditioningSet_exact`
 - `Decaf.theorem3_clique_preferred_equivalence` (plus `theorem3_three_valued`, `theorem3_option`, `theorem3_nonoption`)
+- `Decaf.display_exact_selection`, `Decaf.theorem3_conditioned_all_arguments`, `Decaf.theorem3_minConditioningSet_all_arguments`
 
 See [`lean/README.md`](lean/README.md) for the full paper-to-Lean map, module inventory, and exact theorem signatures.
 
