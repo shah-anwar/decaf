@@ -28,6 +28,7 @@ import random
 import statistics
 import sys
 import time
+import tracemalloc
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -36,7 +37,7 @@ from math import prod
 from pathlib import Path
 from typing import TypeVar
 
-from clinical_scenarios import all_clinical_scenarios
+from clinical_scenarios import all_clinical_scenario_histories, all_clinical_scenarios
 
 from decaf import (
     DeCAF,
@@ -55,6 +56,7 @@ from decaf import (
     evaluate,
     evaluate_conditioned,
     evaluate_oracle,
+    explain,
     is_read_once,
     sceptical_preferred,
     validate,
@@ -103,9 +105,30 @@ def _total_ram_gb() -> float | None:
     return None
 
 
+def _cpu_model() -> str:
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            ) as key:
+                name, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                return str(name).strip()
+        except OSError:
+            pass
+    elif Path("/proc/cpuinfo").exists():
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    return platform.processor() or platform.machine()
+
+
 def environment_info(reps: int) -> dict[str, object]:
     return {
         "os": platform.platform(),
+        "cpu_model": _cpu_model(),
         "processor": platform.processor() or platform.machine(),
         "cpu_count_logical": os.cpu_count(),
         "ram_gb": _total_ram_gb(),
@@ -667,6 +690,8 @@ def profile_theorem2_corpus() -> dict[str, object]:
     imprecise_baseline = 0
     total_decidable = 0
     total_lost_undec = 0
+    role_decidable: Counter[str] = Counter()
+    role_lost: Counter[str] = Counter()
     gate_template_counts: Counter[str] = Counter()
 
     for fw in samples:
@@ -681,6 +706,20 @@ def profile_theorem2_corpus() -> dict[str, object]:
             if g.source_hub is not None:
                 h = next(hub for hub in fw.hubs if hub.id == g.source_hub)
                 undef_links += sum(opt not in g.beta for opt in h.options)
+
+        graph = validate(fw)
+        choice_opts = {o for h in fw.hubs if not h.is_dependency for o in h.options}
+        gate_ids = {g.id for g in fw.gates}
+        eps_ids = {h.exhaustiveness for h in fw.hubs if h.exhaustiveness is not None}
+        dep_side_args = {
+            a
+            for root, args in graph.trees.items()
+            if ("tree", root) in graph.dependency_side
+            for a in args
+        }
+        non_mutual_out = {e.source for e in fw.attacks if not e.mutual} | {
+            r.source for r in fw.reliances if r.source in gate_ids
+        }
 
         base = evaluate(fw)
         for h in fw.hubs:
@@ -700,8 +739,35 @@ def profile_theorem2_corpus() -> dict[str, object]:
         for a, lbl in exact.labels.items():
             if lbl is not UNDEC:
                 total_decidable += 1
+                if a in dep_side_args or a in eps_ids:
+                    role = "dependency_or_eps"
+                elif a in choice_opts:
+                    role = "hub_option"
+                elif a in gate_ids:
+                    role = "criterion_gate"
+                elif a not in non_mutual_out:
+                    role = "root_decision"
+                else:
+                    role = "intermediate_reply"
+                role_decidable[role] += 1
                 if base.labels[a] is UNDEC:
                     total_lost_undec += 1
+                    role_lost[role] += 1
+
+    role_breakdown = {
+        role: {
+            "decidable": role_decidable[role],
+            "lost": role_lost[role],
+            "lost_pct": round(100.0 * role_lost[role] / max(1, role_decidable[role]), 2),
+        }
+        for role in (
+            "root_decision",
+            "hub_option",
+            "criterion_gate",
+            "intermediate_reply",
+            "dependency_or_eps",
+        )
+    }
 
     return {
         "total_frameworks": len(samples),
@@ -743,14 +809,32 @@ def profile_theorem2_corpus() -> dict[str, object]:
         "baseline_lost_decidable_labels_pct": round(
             100.0 * total_lost_undec / max(1, total_decidable), 2
         ),
+        "baseline_lost_by_role": role_breakdown,
     }
 
 
 def _stats(xs: list[float]) -> dict[str, float]:
+    qs = statistics.quantiles(xs, n=4) if len(xs) >= 4 else [min(xs), statistics.median(xs), max(xs)]
     return {
         "median_ms": round(statistics.median(xs), 3),
+        "iqr_ms": round(qs[2] - qs[0], 3),
         "mean_ms": round(statistics.mean(xs), 3),
         "max_ms": round(max(xs), 3),
+    }
+
+
+def _paired_speedup(other: list[float], base: list[float]) -> dict[str, float]:
+    ratios = [o / max(b, 1e-6) for o, b in zip(other, base, strict=True)]
+    qs = (
+        statistics.quantiles(ratios, n=4)
+        if len(ratios) >= 4
+        else [min(ratios), statistics.median(ratios), max(ratios)]
+    )
+    return {
+        "median_x": round(statistics.median(ratios), 2),
+        "iqr_x": round(qs[2] - qs[0], 2),
+        "min_x": round(min(ratios), 2),
+        "max_x": round(max(ratios), 2),
     }
 
 
@@ -868,11 +952,19 @@ def bench_head_to_head(seed: int, count: int, reps: int) -> dict[str, object]:
             "median_solve_ms": round(statistics.median(metrics["clique_sat_solve"]), 3),
         },
         "clique_sat_target": _stats(metrics["clique_sat_target"]),
+        "paired_speedup_over_k_min": {
+            "clique_sat_full": _paired_speedup(metrics["clique_sat_full"], metrics["k_min"]),
+            "sat_full": _paired_speedup(metrics["sat_full"], metrics["k_min"]),
+            "oracle": _paired_speedup(metrics["oracle"], metrics["k_min"]),
+        },
         "matched_n20": {
             "k_min": _stats(metrics["k_min"][:20]),
             "sat_full": _stats(metrics["sat_full"][:20]),
             "clique_sat_full": _stats(metrics["clique_sat_full"][:20]),
             "clique_enum": _stats(metrics["clique_enum"]),
+            "paired_speedup_enum_over_k_min": _paired_speedup(
+                metrics["clique_enum"], metrics["k_min"][:20]
+            ),
         },
     }
 
@@ -964,25 +1056,33 @@ def bench_diamonds_and_budget(reps: int) -> dict[str, object]:
             km = compute_min_conditioning_set(fw, base)
             cand_bound = prod(len(base.hub_states[h].worlds) for h in km)
             t_kmin, res = _median_ms(reps, evaluate_conditioned, fw, km)
+            peak_kb: float | None = None
+            if c == 10:
+                tracemalloc.start()
+                evaluate_conditioned(fw, km)
+                _, peak = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+                peak_kb = round(peak / 1024.0, 1)
             t_sat_full, r_sat = _median_ms(reps, evaluate_sat, fw)
             assert r_sat == res.labels
             t_sat_one, _ = _median_ms(reps, evaluate_sat, fw, target=f"y{c - 1}")
             t_csat, r_csat = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f)[2])
             assert r_csat == res.display_labels
-            scaling.append(
-                {
-                    "c": c,
-                    "k": 2,
-                    "pruning": pruning,
-                    "k_min_size": len(km),
-                    "candidate_bound": cand_bound,
-                    "admissible_worlds": res.world_count,
-                    "k_min_ms": round(t_kmin, 3),
-                    "sat_full_ms": round(t_sat_full, 3),
-                    "sat_target_ms": round(t_sat_one, 3),
-                    "clique_sat_full_ms": round(t_csat, 3),
-                }
-            )
+            row_d: dict[str, object] = {
+                "c": c,
+                "k": 2,
+                "pruning": pruning,
+                "k_min_size": len(km),
+                "candidate_bound": cand_bound,
+                "admissible_worlds": res.world_count,
+                "k_min_ms": round(t_kmin, 3),
+                "sat_full_ms": round(t_sat_full, 3),
+                "sat_target_ms": round(t_sat_one, 3),
+                "clique_sat_full_ms": round(t_csat, 3),
+            }
+            if peak_kb is not None:
+                row_d["k_min_peak_kb"] = peak_kb
+            scaling.append(row_d)
 
     fw_b = make_reconvergent_diamonds(8, k=2, upstream_pruning=False)
     exact_b = evaluate_conditioned(fw_b)
@@ -1055,6 +1155,64 @@ def bench_clinical_scenarios(reps: int) -> list[dict[str, object]]:
     return rows
 
 
+def bench_incremental_replay(reps: int) -> list[dict[str, object]]:
+    """Measure per-move admission, K_min recomputation, exact eval, and explanation across histories."""
+    rows: list[dict[str, object]] = []
+    for sc, steps in all_clinical_scenario_histories():
+        admit_times: list[float] = []
+        kmin_id_times: list[float] = []
+        eval_times: list[float] = []
+        explain_times: list[float] = []
+        total_step_times: list[float] = []
+        prev_km: frozenset[str] = frozenset()
+        km_changes = 0
+        max_km = 0
+
+        for step in steps:
+            t_admit, fw_after = _median_ms(reps, step.replay_fn)
+            assert fw_after == step.after
+
+            def _identify(fw: DeCAF = fw_after) -> tuple[frozenset[str], object]:
+                b = evaluate(fw)
+                return compute_min_conditioning_set(fw, b), b
+
+            t_id, (km, _) = _median_ms(reps, _identify)
+            if km != prev_km:
+                km_changes += 1
+                prev_km = km
+            max_km = max(max_km, len(km))
+
+            t_eval, res = _median_ms(reps, evaluate_conditioned, fw_after, km, trace=True)
+            t_exp = 0.0
+            if sc.target in fw_after.arguments:
+                t_exp, _ = _median_ms(reps, explain, fw_after, res, sc.target)
+
+            admit_times.append(t_admit)
+            kmin_id_times.append(t_id)
+            eval_times.append(t_eval)
+            explain_times.append(t_exp)
+            total_step_times.append(t_admit + t_id + t_eval + t_exp)
+
+        rows.append(
+            {
+                "scenario": sc.name,
+                "moves": len(steps),
+                "k_min_changes": km_changes,
+                "max_k_min_size": max_km,
+                "median_admit_ms": round(statistics.median(admit_times), 3),
+                "median_kmin_id_ms": round(statistics.median(kmin_id_times), 3),
+                "median_eval_ms": round(statistics.median(eval_times), 3),
+                "median_explain_ms": round(
+                    statistics.median([t for t in explain_times if t > 0] or [0.0]), 3
+                ),
+                "median_total_step_ms": round(statistics.median(total_step_times), 3),
+                "max_total_step_ms": round(max(total_step_times), 3),
+                "cumulative_history_ms": round(sum(total_step_times), 2),
+            }
+        )
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run DeCAF benchmarks.")
     parser.add_argument("--seed", type=int, default=2026)
@@ -1071,6 +1229,7 @@ def main() -> None:
         "read_once_ktt": bench_read_once_ktt(args.reps),
         "diamonds": bench_diamonds_and_budget(args.reps),
         "clinical_scenarios": bench_clinical_scenarios(args.reps),
+        "incremental_replay": bench_incremental_replay(args.reps),
     }
     payload = json.dumps(results, indent=2)
     if args.output is not None:

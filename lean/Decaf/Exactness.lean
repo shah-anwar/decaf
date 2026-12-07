@@ -1045,6 +1045,93 @@ theorem lemma_A9_extension {n : Nat} {F : Framework n} (hF : WellFormed F)
     exact (hread v ⟨none, hv⟩ idx (fun s _ => valid s)).symm.trans
       (F.read_agrees hF hw F.Up_closed ha hseed (hs none) hv idx).symm
 
+/-- Corollary A.1 (World Feasibility). Under a conditioning set K, every
+admissible world w is realised on all of K by some genuine joint choice
+resolution σ (combining Lemmas A.7 and A.8 directly, without shifting w). -/
+theorem admissibleWorld_realizable {n : Nat} {F : Framework n} (hF : WellFormed F)
+    {K : F.HubSet} (hK : IsConditioningSet F K) {w : F.World}
+    (hw : F.admissibleWorld K w) :
+    ∃ σ : F.JointChoiceResolution, ∀ q, K q → σ.choice q = w q := by
+  classical
+  let Cut := {h : F.Vertex // K h ∧ ¬ F.D0 h}
+  let region : Cut → F.HubSet := fun h => F.Up K h.val
+  have hex (h : Cut) := lemma_A8_feasibility hF hK hw h.property.1 h.property.2
+  let seeds : Cut → F.Assignment := fun h => Classical.choose (hex h)
+  have hsep := lemma_A7_separation hF hK
+  have hd (i j : Cut) (u : F.Vertex) (hi : region i u) (hj : region j u) : i = j :=
+    Subtype.ext (hsep.1 i.property.1 j.property.1 hi hj)
+  obtain ⟨seed, hseed, hs, hcons⟩ := F.combine_consistent hF hK hw region seeds hd
+    (fun _ => F.Up_closed)
+    (fun h => ⟨(Classical.choose_spec (hex h)).1, (Classical.choose_spec (hex h)).2.1⟩)
+  let Z (u : F.Vertex) : Prop := ∃ i, region i u
+  let locked (u : F.Vertex) : Prop := Z u ∨ (K u ∧ ¬ F.D0 u)
+  let b := F.completion seed locked
+  have hclosed : F.AncestorClosed K Z := by
+    rintro e ⟨i, hi⟩ hf
+    exact ⟨i, F.Up_closed e hi hf⟩
+  have hread (u : F.Vertex) (hu : Z u) (idx : Nat)
+      (hprior : ∀ s, s.val < u.val → F.allows b s (b.choice s)) :
+      F.resolvedAt seed u idx = F.resolvedAt b u idx := by
+    apply F.resolvedAt_congr (a := seed) (b := b) rfl rfl
+    intro p hp
+    obtain ⟨e, he, he'⟩ := F.incoming_wire hp
+    by_cases hdp : F.D0 p.val
+    · exact F.deterministic_agrees hF hw hseed hdp (fun s hlt =>
+        hprior s (Nat.lt_of_le_of_lt hlt p.property))
+    · by_cases hkp : K p.val
+      · exact (F.completion_locked (locked := locked) (Or.inr ⟨hkp, hdp⟩)).1
+      · have hZ : Z p.val := by
+          rw [← he']
+          exact hclosed e (he.symm ▸ hu) (he'.symm ▸ (fun h => h.elim hkp hdp))
+        exact (F.completion_locked (locked := locked) (Or.inl hZ)).1
+  have hperm (u) (hu : locked u) :
+      F.allows seed u (seed.choice u) ∧
+        ∀ e : F.Wire, e.head = u → ¬ F.fixed K e.source → Z e.source := by
+    rcases hu with ⟨i, hi⟩ | hh
+    · refine ⟨hcons i u hi, fun e he hf => hclosed e (he.symm ▸ ⟨i, hi⟩) hf⟩
+    · let i : Cut := ⟨u, hh⟩
+      have hseedchoice : seed.choice u = w u := by
+        have h := hseed u (Or.inl hh.1)
+        simpa [Framework.readChoices, hh.1] using h
+      have hpre (e : F.Wire) (he : e.head = u) (hf : ¬ F.fixed K e.source) :
+          F.Up K u e.source := by
+        refine ⟨hf, [e], ?_⟩
+        exact he ▸ Path.step e (fun h => hf (Or.inr h)) (fun h => hf (Or.inl h))
+          (he.symm ▸ hh.2)
+      refine ⟨?_, fun e he hf => ⟨i, hpre e he hf⟩⟩
+      rw [hseedchoice]
+      have h' := Classical.choose_spec (hex i)
+      exact (F.allows_agrees hF hK.hubOnly hw (F.Up_closed (v := u)) h'.1 hseed
+        (hs i) hpre).mp h'.2.2
+  have valid (u : F.Vertex) : F.allows b u (b.choice u) := by
+    apply (WellFounded.induction (InvImage.wf Fin.val Nat.lt_wfRel.wf) u)
+    intro x ih
+    by_cases hlock : locked x
+    · have ⟨hx, hp⟩ := hperm x hlock
+      have he := (F.completion_locked (seed := seed) hlock).1
+      change seed.choice x = b.choice x at he
+      rw [← he]
+      cases hnode : F.node x with
+      | tree => simp [Framework.allows, hnode]
+      | hub hub =>
+        apply (F.allows_congr (a := seed) (b := b) ?_).mp hx
+        intro s hs'
+        obtain ⟨e, he', hs⟩ := F.incoming_wire hs'
+        have hHub : F.isHub x = true := by simp [Framework.isHub, hnode, Node.isHub]
+        have ht' := F.incoming_tree hF hHub hs'
+        have hn : ¬ F.fixed K s.val := F.tree_not_fixed hK ht'
+        exact hread s.val (hs ▸ hp e he' (hs.symm ▸ hn)) 0
+          (fun p hl => ih p (Nat.lt_trans hl s.property))
+    · exact F.completion_open hlock
+  let σ : F.JointChoiceResolution := ⟨b, valid⟩
+  refine ⟨σ, ?_⟩
+  intro q hq
+  have hEq : seed.choice q = w q := by
+    simpa [Framework.readChoices, hq] using hseed q (Or.inl hq)
+  by_cases hdp : F.D0 q
+  · exact (F.deterministic_agrees hF hw hseed hdp (fun s _ => valid s)).symm.trans hEq
+  · exact (F.completion_locked (locked := locked) (Or.inr ⟨hq, hdp⟩)).1.symm.trans hEq
+
 end Decaf
 
 namespace Decaf

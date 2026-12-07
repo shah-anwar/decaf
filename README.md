@@ -25,7 +25,7 @@ The companion codebase implements and verifies the paper's core results:
 | [`src/decaf/`](src/decaf/) | Pure-Python reference engine (Python $\ge 3.11$, standard library only at runtime, strict `mypy` and `ruff`). |
 | [`tests/`](tests/) | Paper examples (Figs. 1–4), directional reply-forest / move / explanation / exact-selection / Proposition 3(2) path-decomposition regression tests, differential fuzzing against brute-force oracles, and executable clique-encoding probes. |
 | [`benchmarks/`](benchmarks/run_benchmarks.py) | Reproducible corpus-profile, structured scaling, 8 stylised clinical guideline scenarios ([`clinical_scenarios.py`](benchmarks/clinical_scenarios.py)), and comparative runtime benchmarks (per-hub, $K_{\min}$, $K_{\mathrm{fork}}$, brute-force oracle, direct DeCAF-SAT and pure-Dung Clique-SAT on PySAT CaDiCaL195, and exhaustive clique preferred solver). |
-| [`lean/`](lean/README.md) | Pure Lean 4 (`v4.36.0`, standard library only, zero Mathlib; 6,541 lines across 13 modules) mechanisation of Theorem 2, $K_{\min}$, Theorem 3, Corollary 2 (`display_exact_selection`), and non-vacuity witnesses (`fig3`, `serialFork`, `rivalDepGate`). |
+| [`lean/`](lean/README.md) | Pure Lean 4 (`v4.36.0`, standard library only, zero Mathlib; 6,629 lines across 13 modules) mechanisation of Theorem 2, $K_{\min}$, Corollary A.1 (`admissibleWorld_realizable`), Theorem 3, Corollary 2 (`display_exact_selection`), and non-vacuity witnesses (`fig3`, `serialFork`, `rivalDepGate`). |
 
 ## Python reference engine
 
@@ -93,11 +93,12 @@ lake env lean Decaf/MainTheorems.lean
 lake env leanchecker Decaf.MainTheorems
 ```
 
-Checked main theorems (all 11 depending only on standard axioms `[propext, Classical.choice, Quot.sound]`):
+Checked main theorems (all 12 depending only on standard axioms `[propext, Classical.choice, Quot.sound]`):
 
 - `Decaf.theorem2_sound`, `Decaf.theorem2_exact`, `Decaf.read_once_exact`
 - `Decaf.forkSet_is_conditioning_set`, `Decaf.fork_set_exact`
 - `Decaf.minConditioningSet_is_conditioning_set`, `Decaf.minConditioningSet_subset`, `Decaf.minConditioningSet_exact`
+- `Decaf.admissibleWorld_realizable` (Corollary A.1: full-conditioning world feasibility)
 - `Decaf.theorem3_clique_preferred_equivalence` (plus `theorem3_three_valued`, `theorem3_option`, `theorem3_nonoption`)
 - `Decaf.display_exact_selection`, `Decaf.theorem3_conditioned_all_arguments`, `Decaf.theorem3_minConditioningSet_all_arguments`
 

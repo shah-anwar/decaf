@@ -10,6 +10,7 @@ or clinical guidance.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from decaf import (
@@ -511,3 +512,59 @@ def all_clinical_scenarios() -> tuple[ClinicalScenario, ...]:
         scenario_heart_failure_hyperk(),
         scenario_severe_cap(),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedMove:
+    move_kind: str
+    before: DeCAF
+    after: DeCAF
+    replay_fn: Callable[[], DeCAF]
+
+
+def all_clinical_scenario_histories() -> tuple[tuple[ClinicalScenario, tuple[RecordedMove, ...]], ...]:
+    """Replay each clinical scenario builder while recording every append-only move step."""
+    global add_dependency, add_gate, add_option, add_reply, add_rival
+    builders = (
+        scenario_sepsis_resuscitation,
+        scenario_pe_workup,
+        scenario_perioperative_bundle,
+        scenario_acute_stroke,
+        scenario_aki_nephrotoxin_audit,
+        scenario_gi_bleed_dapt,
+        scenario_heart_failure_hyperk,
+        scenario_severe_cap,
+    )
+    orig = (add_dependency, add_gate, add_option, add_reply, add_rival)
+    out: list[tuple[ClinicalScenario, tuple[RecordedMove, ...]]] = []
+    for builder in builders:
+        steps: list[RecordedMove] = []
+
+        def _wrap(
+            kind: str, fn: Callable[..., DeCAF], log: list[RecordedMove] = steps
+        ) -> Callable[..., DeCAF]:
+            def wrapped(fw: DeCAF, *args: object, **kwargs: object) -> DeCAF:
+                nxt = fn(fw, *args, **kwargs)
+                log.append(
+                    RecordedMove(
+                        move_kind=kind,
+                        before=fw,
+                        after=nxt,
+                        replay_fn=lambda f=fn, prev=fw, a=args, kw=kwargs: f(prev, *a, **kw),
+                    )
+                )
+                return nxt
+
+            return wrapped
+
+        try:
+            add_dependency = _wrap("dependency", orig[0])  # type: ignore[assignment]
+            add_gate = _wrap("gate", orig[1])  # type: ignore[assignment]
+            add_option = _wrap("option", orig[2])  # type: ignore[assignment]
+            add_reply = _wrap("reply", orig[3])  # type: ignore[assignment]
+            add_rival = _wrap("rival", orig[4])  # type: ignore[assignment]
+            sc = builder()
+        finally:
+            add_dependency, add_gate, add_option, add_reply, add_rival = orig
+        out.append((sc, tuple(steps)))
+    return tuple(out)

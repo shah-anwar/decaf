@@ -12,4 +12,5 @@ import Decaf.Examples
 #print axioms Decaf.display_exact_selection
 #print axioms Decaf.theorem3_conditioned_all_arguments
 #print axioms Decaf.theorem3_minConditioningSet_all_arguments
+#print axioms Decaf.admissibleWorld_realizable
 

@@ -58,6 +58,7 @@ Build completed successfully (28 jobs).
 | Appendix A.7 | `lemma_A7_separation` | [Conditioning.lean](Decaf/Conditioning.lean) |
 | Appendix A.8 | `lemma_A8_feasibility` | [Exactness.lean](Decaf/Exactness.lean) |
 | Appendix A.9 | `Framework.completion`, `lemma_A9_extension` | [Exactness.lean](Decaf/Exactness.lean) |
+| Corollary A.1 (World Feasibility) | `admissibleWorld_realizable` | [Exactness.lean](Decaf/Exactness.lean) |
 | Theorem 2(1) | `theorem2_sound` | [Soundness.lean](Decaf/Soundness.lean) |
 | Theorem 2(2) | `theorem2_exact`, `read_once_exact`, `fork_set_exact` | [Exactness.lean](Decaf/Exactness.lean) |
 | Fork set validity | `forkSet_is_conditioning_set` | [Conditioning.lean](Decaf/Conditioning.lean) |
@@ -80,7 +81,7 @@ In the well-formed Figure 3 variant `serialFork`, both feeds into the discharge 
 
 ## Module sizes
 
-Counts include comments and blank lines. The Lean sources contain 6541 lines.
+Counts include comments and blank lines. The Lean sources contain 6629 lines.
 
 | File | Lines | Content |
 | --- | ---: | --- |
@@ -92,11 +93,11 @@ Counts include comments and blank lines. The Lean sources contain 6541 lines.
 | [Semantics.lean](Decaf/Semantics.lean) | 175 | Per-hub evaluation, joint choice resolutions and conditioned runs |
 | [Soundness.lean](Decaf/Soundness.lean) | 245 | Theorem 2(1) and run refinement |
 | [Conditioning.lean](Decaf/Conditioning.lean) | 462 | Multiplicity-sensitive paths, independence, separation, fork sets and the minimum conditioning set |
-| [Exactness.lean](Decaf/Exactness.lean) | 1284 | Local realizability, feasibility, extension and Theorem 2(2) |
+| [Exactness.lean](Decaf/Exactness.lean) | 1371 | Local realizability, feasibility, extension, world-feasibility corollary and Theorem 2(2) |
 | [Dung.lean](Decaf/Dung.lean) | 365 | Admissibility, preferred extensions, stability and SCC decomposition |
 | [CliqueEquivalence.lean](Decaf/CliqueEquivalence.lean) | 2167 | Pure-Dung encoding, three-valued equivalence, and exact sceptical selection for all arguments |
 | [Examples.lean](Decaf/Examples.lean) | 533 | Figure 3, strict fork-set inclusion witness, and rival-hub dependency gate witness |
-| [MainTheorems.lean](Decaf/MainTheorems.lean) | 15 | Public imports and axiom audit |
+| [MainTheorems.lean](Decaf/MainTheorems.lean) | 16 | Public imports and axiom audit |
 
 ## Checked statements
 
