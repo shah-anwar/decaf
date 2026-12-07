@@ -578,3 +578,37 @@ def test_approximate_conditioning_explanation_distinguished_from_exact():
     assert explain(fw, approx, "y").reason == "approximate conditioned"
     assert "sound approximate runs" in render_text(explain(fw, approx, "y"))
     assert explain(fw, exact, "y").reason == "conditioned"
+
+
+def test_gate_reliance_cannot_overlap_or_reciprocate_ordinary_attack():
+    # g ->> y combined with y -> g would expand into an odd 3-cycle g -> neg_g -> y -> g.
+    base = add_option(DeCAF(), "H", "x", hub_type="choice")
+    base = add_reply(base, "y")
+    base = add_gate(base, "g", "y", "reliance", Gate("g", HubTemplate.PRESENCE, "H"))
+    reciprocal = replace(base, attacks=(*base.attacks, AttackEdge("y", "g")))
+    with pytest.raises(WellFormednessError, match="parallel reply or gate-reliance"):
+        validate(reciprocal)
+    overlapping = replace(base, attacks=(*base.attacks, AttackEdge("g", "y")))
+    with pytest.raises(WellFormednessError, match="exactly one outgoing edge"):
+        validate(overlapping)
+
+
+def test_dependency_side_reconvergence_requires_conditioning():
+    # Rival dependency hub H1 reconverges on downstream Dependency-Side 1-Hub d2:
+    # H1 ->> m -> d2 and H1 ->> p -> n -> d2. Both resolutions make d2 OUT, while per-hub is UNDEC.
+    fw = add_dependency(DeCAF(), "H1", "d1_pos", "fact_claim")
+    fw = add_rival(fw, "H1", "d1_neg", False, exhaustiveness_id="e1")
+    fw = add_dependency(fw, "H2", "d2", "fact_claim")
+    fw = add_reply(fw, "m", "d2", reliances=("H1",))
+    fw = add_reply(fw, "n", "d2")
+    fw = add_reply(fw, "p", "n", reliances=("H1",))
+
+    graph = validate(fw)
+    assert ("tree", graph.tree_of["d2"]) in graph.dependency_side
+    base = evaluate(fw)
+    assert base.labels["d2"] is Label.UNDEC
+    assert compute_min_conditioning_set(fw, base) == frozenset({"H1"})
+    exact = evaluate_conditioned(fw)
+    oracle = evaluate_oracle(fw)
+    assert exact.labels["d2"] is Label.OUT
+    assert exact.labels == oracle.labels
