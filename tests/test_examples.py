@@ -310,7 +310,7 @@ def test_qsofa_thresholds_and_replies():
     framework = DeCAF()
     for dep in ("BP", "respiration", "mentation", "risk", "weighted"):
         framework = add_dependency(framework, f"H_{dep}", dep, "fact_claim")
-    inputs = ("BP", "respiration", "mentation")
+    inputs = ("H_BP", "H_respiration", "H_mentation")
     framework = add_gate(
         framework,
         "two",
@@ -328,7 +328,7 @@ def test_qsofa_thresholds_and_replies():
             DependencyTemplate.WSUM,
             dependencies=inputs,
             threshold=2.5,
-            weights={"BP": 1.5, "respiration": 1, "mentation": 0},
+            weights={"H_BP": 1.5, "H_respiration": 1, "H_mentation": 0},
         ),
     )
     framework = add_reply(framework, "screen", "mentation")
@@ -355,9 +355,9 @@ def test_weighted_threshold_decimal_boundary():
         Gate(
             "g",
             DependencyTemplate.WSUM,
-            dependencies=("a", "b"),
+            dependencies=("A", "B"),
             threshold=0.8,
-            weights={"a": 0.1, "b": 0.7},
+            weights={"A": 0.1, "B": 0.7},
         ),
     )
     assert select(evaluate(framework), "g", "y") == (IN, OUT)
@@ -397,9 +397,9 @@ def test_append_only_json_log_and_exact_prefix_replay():
             spec=Gate(
                 "sum",
                 DependencyTemplate.WSUM,
-                dependencies=("d2", "d3"),
+                dependencies=("D2", "D3"),
                 threshold=2.5,
-                weights={"d2": 1.5, "d3": 1},
+                weights={"D2": 1.5, "D3": 1},
             ),
         ),
     )

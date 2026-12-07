@@ -62,7 +62,7 @@ Build completed successfully (28 jobs).
 | Theorem 2(2) | `theorem2_exact`, `read_once_exact`, `fork_set_exact` | [Exactness.lean](Decaf/Exactness.lean) |
 | Fork set validity | `forkSet_is_conditioning_set` | [Conditioning.lean](Decaf/Conditioning.lean) |
 | Remark 2 / Theorem 3 | `theorem3_clique_preferred_equivalence`, `theorem3_option`, `theorem3_nonoption`, `theorem3_three_valued` | [CliqueEquivalence.lean](Decaf/CliqueEquivalence.lean) |
-| Figure 3 | `fig3_wellFormed`, `fig3_H3_conditioning`, `fig3_H4_not_conditioning`, `fig3_conditioned_y_out` | [Examples.lean](Decaf/Examples.lean) |
+| Figure 3 & witnesses | `fig3_wellFormed`, `fig3_H3_conditioning`, `fig3_H4_not_conditioning`, `fig3_conditioned_y_out`, `serialFork_strict_subset`, `rivalDepGate_wellFormed` | [Examples.lean](Decaf/Examples.lean) |
 
 `UnattackedExhaustiveness` requires that each explicit exhaustiveness root be free of original attackers and flattened incoming feed attackers. An emitter reliance into exhaustiveness contributes an attacker through its helper. This is the unattacked condition used by the paper's executable clique probe. The proof covers mutual rebuts attached to hub options. It preserves an observed reply-tree label by selecting its internally accepted root when needed, then completes the later choices. The two preferred unanimity tests are equivalent to the resolution tests, with `theorem3_three_valued` giving equality of the resulting labels.
 
@@ -80,7 +80,7 @@ In the well-formed Figure 3 variant `serialFork`, both feeds into the discharge 
 
 ## Module sizes
 
-Counts include comments and blank lines. The Lean sources contain 6126 lines.
+Counts include comments and blank lines. The Lean sources contain 6193 lines.
 
 | File | Lines | Content |
 | --- | ---: | --- |
@@ -88,14 +88,14 @@ Counts include comments and blank lines. The Lean sources contain 6126 lines.
 | [Label.lean](Decaf/Label.lean) | 139 | Three-valued labels, concretisation and refinement |
 | [Templates.lean](Decaf/Templates.lean) | 425 | Table 1, hub choices and weighted dependency templates |
 | [Tree.lean](Decaf/Tree.lean) | 548 | Grounded and strictly resolved extended reply trees |
-| [Syntax.lean](Decaf/Syntax.lean) | 183 | Typed hubs, extended trees and the topological multigraph |
+| [Syntax.lean](Decaf/Syntax.lean) | 182 | Typed hubs, extended trees and the topological multigraph |
 | [Semantics.lean](Decaf/Semantics.lean) | 175 | Per-hub evaluation, joint choice resolutions and conditioned runs |
 | [Soundness.lean](Decaf/Soundness.lean) | 245 | Theorem 2(1) and run refinement |
 | [Conditioning.lean](Decaf/Conditioning.lean) | 462 | Multiplicity-sensitive paths, independence, separation, fork sets and the minimum conditioning set |
 | [Exactness.lean](Decaf/Exactness.lean) | 1284 | Local realizability, feasibility, extension and Theorem 2(2) |
 | [Dung.lean](Decaf/Dung.lean) | 365 | Admissibility, preferred extensions, stability and SCC decomposition |
 | [CliqueEquivalence.lean](Decaf/CliqueEquivalence.lean) | 1822 | Pure-Dung encoding and the three-valued equivalence |
-| [Examples.lean](Decaf/Examples.lean) | 465 | Figure 3 and the strict fork-set inclusion witness |
+| [Examples.lean](Decaf/Examples.lean) | 533 | Figure 3, strict fork-set inclusion witness, and rival-hub dependency gate witness |
 | [MainTheorems.lean](Decaf/MainTheorems.lean) | 12 | Public imports and axiom audit |
 
 ## Checked statements

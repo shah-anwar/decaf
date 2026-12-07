@@ -8,6 +8,7 @@ tmp/
 *.log
 *.bak
 *.orig
+benchmarks/results.json
 
 # Python
 __pycache__/

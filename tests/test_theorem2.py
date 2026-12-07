@@ -71,7 +71,7 @@ def _sample(rng, index):
             arg = f"{letter}{rng.randrange(option_count)}"
             framework = add_reply(framework, f"r{letter}", arg, mutual=rng.random() < 0.45)
     template = rng.choice(tuple(DependencyTemplate))
-    inputs = ("d0", "d1") if rng.random() < 0.25 else ("d0", "d1", "d2")
+    inputs = ("D0", "D1") if rng.random() < 0.25 else ("D0", "D1", "D2")
     target = "d2" if len(inputs) == 2 and rng.random() < 0.5 else rng.choice(("y", "z", "u"))
     threshold = None
     weights = {}
@@ -169,10 +169,16 @@ def test_theorem2(seed, count):
         _sound(base, oracle, (seed, i, "baseline"))
         forks = compute_fork_set(framework, base)
         assert is_conditioning_set(framework, base, forks), (seed, i, forks)
-        exact = evaluate_conditioned(framework)
-        assert exact.conditioning_set == forks
-        assert exact.labels == oracle.labels, (seed, i, forks, framework)
         k_star = _check_min_conditioning_set(framework, base, oracle, forks, (seed, i))
+        exact = evaluate_conditioned(framework)
+        assert exact.conditioning_set == k_star
+        assert exact.labels == oracle.labels, (seed, i, k_star, framework)
+        assert evaluate_conditioned(framework, forks).labels == oracle.labels, (
+            seed,
+            i,
+            forks,
+            framework,
+        )
         stats["strict_savings"] += k_star < forks
         if is_read_once(framework, base):
             stats["read_once"] += 1
@@ -297,10 +303,10 @@ def test_three_hub_chained_reconvergence():
         assert forks in ({"H1"}, {"H1", "H2"}), (seed, i, forks)
         stats["two_forks"] += len(forks) == 2
         assert is_conditioning_set(framework, base, forks), (seed, i, forks)
-        exact = evaluate_conditioned(framework)
-        assert exact.conditioning_set == forks
-        assert exact.labels == oracle.labels, (seed, i, framework)
         k_star = _check_min_conditioning_set(framework, base, oracle, forks, (seed, i))
+        exact = evaluate_conditioned(framework)
+        assert exact.conditioning_set == k_star
+        assert exact.labels == oracle.labels, (seed, i, framework)
         stats["strict_savings"] += k_star < forks
         stats["baseline_imprecise"] += base.labels != oracle.labels
 

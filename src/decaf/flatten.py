@@ -54,18 +54,61 @@ def flatten(framework: DeCAF) -> DungAF:
         attacks.add((helper, reliance.target))
 
     for gate in framework.gates:
+        dep_args = [graph.hubs[hub_id].options[0] for hub_id in gate.dependencies]
         match gate.template:
             case DependencyTemplate.DEP_ALL:
-                attacks.update((negative[arg], gate.id) for arg in gate.dependencies)
+                attacks.update((negative[arg], gate.id) for arg in dep_args)
             case DependencyTemplate.DEP_ANY:
                 helper = fresh(f"none({gate.id})")
-                attacks.update((arg, helper) for arg in gate.dependencies)
+                attacks.update((arg, helper) for arg in dep_args)
                 attacks.add((helper, gate.id))
             case DependencyTemplate.DEP_NONE:
-                attacks.update((arg, gate.id) for arg in gate.dependencies)
+                attacks.update((arg, gate.id) for arg in dep_args)
             case _:
                 raise DecafError("flattening requires DEP_ALL, DEP_ANY, or DEP_NONE gates")
     return DungAF(frozenset(arguments), frozenset(attacks))
+
+
+def _grounded_with_ranks(
+    arguments: Iterable[_Node],
+    attacks: Iterable[tuple[_Node, _Node]],
+    fixed: Mapping[_Node, Label] | None = None,
+) -> tuple[dict[_Node, Label], dict[_Node, int]]:
+    """Linear BFS worklist returning grounded labels and well-founded justification ranks."""
+    outgoing: dict[_Node, list[_Node]] = {arg: [] for arg in arguments}
+    remaining = dict.fromkeys(outgoing, 0)
+    for source, target in attacks:
+        outgoing[source].append(target)
+        remaining[target] += 1
+    labels = dict(fixed) if fixed is not None else {}
+    ranks: dict[_Node, int] = {
+        arg: 0 for arg, label in labels.items() if label is not Label.UNDEC
+    }
+    max_attacker_rank: dict[_Node, int] = dict.fromkeys(outgoing, 0)
+    for arg, count in remaining.items():
+        if count == 0 and arg not in labels:
+            labels[arg] = Label.IN
+            ranks[arg] = 0
+    ready = deque(arg for arg, label in labels.items() if label is not Label.UNDEC)
+    while ready:
+        arg = ready.popleft()
+        rank = ranks[arg]
+        for target in outgoing[arg]:
+            if target in labels:
+                continue
+            if labels[arg] is Label.IN:
+                labels[target] = Label.OUT
+                ranks[target] = rank + 1
+                ready.append(target)
+            else:
+                if rank > max_attacker_rank[target]:
+                    max_attacker_rank[target] = rank
+                remaining[target] -= 1
+                if remaining[target] == 0:
+                    labels[target] = Label.IN
+                    ranks[target] = max_attacker_rank[target] + 1
+                    ready.append(target)
+    return {arg: labels.get(arg, Label.UNDEC) for arg in outgoing}, ranks
 
 
 def _grounded(
@@ -74,30 +117,8 @@ def _grounded(
     fixed: Mapping[_Node, Label] | None = None,
 ) -> dict[_Node, Label]:
     """Linear worklist for the least grounded fixpoint with fixed external leaves."""
-    outgoing: dict[_Node, list[_Node]] = {arg: [] for arg in arguments}
-    remaining = dict.fromkeys(outgoing, 0)
-    for source, target in attacks:
-        outgoing[source].append(target)
-        remaining[target] += 1
-    labels = dict(fixed) if fixed is not None else {}
-    for arg, count in remaining.items():
-        if count == 0 and arg not in labels:
-            labels[arg] = Label.IN
-    ready = deque(arg for arg, label in labels.items() if label is not Label.UNDEC)
-    while ready:
-        arg = ready.popleft()
-        for target in outgoing[arg]:
-            if target in labels:
-                continue
-            if labels[arg] is Label.IN:
-                labels[target] = Label.OUT
-                ready.append(target)
-            else:
-                remaining[target] -= 1
-                if remaining[target] == 0:
-                    labels[target] = Label.IN
-                    ready.append(target)
-    return {arg: labels.get(arg, Label.UNDEC) for arg in outgoing}
+    labels, _ = _grounded_with_ranks(arguments, attacks, fixed)
+    return labels
 
 
 def grounded(framework: DungAF) -> dict[str, Label]:

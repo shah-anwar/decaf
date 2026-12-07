@@ -1,29 +1,31 @@
 # DeCAF: Dependency–Choice Argumentation Frameworks
 
-Pure-Python reference engine, differential verification suite, and pure Lean 4 mechanisation for **DeCAF: Dependency–Choice Argumentation Frameworks**.
+Pure-Python reference engine, differential verification suite, comparative solver benchmarks, and pure Lean 4 mechanisation for **DeCAF: Dependency–Choice Argumentation Frameworks**.
 
 ## Overview
 
-DeCAF extends append-only, scheme-governed tree-like argumentation frameworks (*reply forests*) to support four deliberation patterns while preserving tractable semantics:
+DeCAF extends append-only, scheme-governed, rooted **reply forests** to handle four deliberation patterns while preserving tractable semantics:
 
 1. **Shared dependencies** with coupled reinstatement and local *"not here"* exceptions (`1-Hubs` and 1-to-many reliance emitters).
-2. **Rival observations** with consequences of their own (append-only `Rival` move into a dependency hub, no rewiring).
+2. **Rival observations** with consequences of their own (append-only `Rival` move into a dependency hub, preserving all emitter reliances and dependency gates referencing that hub).
 3. **$k$-way mutually exclusive choices** ($k \ge 3$) with $O(k)$ membership links instead of an $O(k^2)$ clique.
-4. **Sceptical reasoning by cases** (floating conclusions) over surviving alternatives, guarded by an explicit, challengeable exhaustiveness argument $\varepsilon_H$.
+4. **Sceptical reasoning by cases** (floating conclusions) over surviving alternatives, guarded by a unique, challengeable exhaustiveness argument $\varepsilon_H$.
 
 The companion codebase implements and verifies the paper's core results:
 
-- **Soundness and exactness of forward split-point cutset conditioning** (Theorem 2): bottom-up evaluation is sound for any conditioning set $K$ (enabling an anytime pass-budget fallback), polynomial and exact on the read-once fragment ($K = \varnothing$), and exact whenever $K$ satisfies the split-point conditions.
-- **Unique minimum conditioning set $K_{\min}$**: every well-formed DeCAF has a unique least conditioning set $K_{\min} \subseteq K_{\mathrm{fork}}$, computable in polynomial time via `compute_min_conditioning_set`.
-- **Clique–preferred equivalence** (Theorem 3): for every well-formed DeCAF with unattacked exhaustiveness arguments and Boolean gates, full three-valued sceptical acceptance over joint choice resolutions (with hub options read by selection) coincides with sceptical preferred acceptance of its pure-Dung clique encoding.
+- **Soundness and exactness of forward split-point cutset conditioning** (Theorem 2): bottom-up evaluation is sound for any conditioning set $K$ (enabling an anytime pass-budget fallback), polynomial and exact on the read-once fragment ($K = \varnothing$), and exact in FPT$(k+c)$ time whenever $K$ satisfies the forward split-point criterion.
+- **Unique least structural conditioning set $K_{\min}$** (Corollary 1): every well-formed DeCAF has a unique least structural conditioning set $K_{\min} \subseteq K_{\mathrm{fork}}$, computable in $O(|\mathcal{H}|\cdot N)$ time via `compute_min_conditioning_set` and used by default in `evaluate_conditioned`.
+- **Clique–preferred equivalence** (Theorem 3): for every well-formed DeCAF with unattacked exhaustiveness arguments and Boolean dependency gates ($\Delta_g \subseteq \mathcal{H}_{\mathrm{dep}}$), full three-valued sceptical acceptance over joint choice resolutions (with hub options read by selection) coincides pointwise with sceptical preferred acceptance of its pure-Dung clique encoding.
+- **Well-founded deterministic explanations** (Proposition 5): grounded justification ranks inside each extended reply tree eliminate circular explanations across mutual rebuts and explicitly separate all six causes of `UNDEC` labels.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
 | [`src/decaf/`](src/decaf/) | Pure-Python reference engine (Python $\ge 3.11$, standard library only at runtime, strict `mypy` and `ruff`). |
-| [`tests/`](tests/) | Paper examples (Figs. 1–4), invariant/move tests, differential fuzzing against the brute-force resolution oracle, and executable clique-encoding probes. |
-| [`lean/`](lean/README.md) | Pure Lean 4 (`v4.36.0`, standard library only, zero Mathlib) mechanisation of Theorem 2, $K_{\min}$, Theorem 3, and the Figure 3 / strict-inclusion witnesses. |
+| [`tests/`](tests/) | Paper examples (Figs. 1–4), directional reply-forest / move / explanation / display-label regression tests, differential fuzzing against brute-force oracles, and executable clique-encoding probes. |
+| [`benchmarks/`](benchmarks/run_benchmarks.py) | Reproducible corpus-profile and comparative runtime benchmarks (per-hub, $K_{\min}$, $K_{\mathrm{fork}}$, brute-force oracle, incremental PySAT CaDiCaL195, and clique preferred solver). |
+| [`lean/`](lean/README.md) | Pure Lean 4 (`v4.36.0`, standard library only, zero Mathlib) mechanisation of Theorem 2, $K_{\min}$, Theorem 3, and non-vacuity witnesses (`fig3`, `serialFork`, `rivalDepGate`). |
 
 ## Python reference engine
 
@@ -40,6 +42,7 @@ from decaf import (
     DeCAF,
     add_dependency,
     add_reply,
+    annotate_gate,
     compute_min_conditioning_set,
     evaluate,
     evaluate_conditioned,
@@ -58,20 +61,26 @@ print(render_text(explain(framework, result, "order")))
 Key evaluation and history APIs:
 
 - `evaluate(framework)` runs the single-pass per-hub evaluator (exact on read-once frameworks; sound in general).
-- `evaluate_conditioned(framework, conditioning_set=..., max_worlds=..., trace=...)` runs forward split-point cutset conditioning, defaulting to `K_fork` (`compute_min_conditioning_set(framework)` computes the unique minimum conditioning set $K_{\min}$). `budget_undec` flags undecided arguments in omitted cones that may gain precision with a larger pass budget.
-- `result.labels` holds internal labels; `result.display_labels` holds hub-committed labels. For weighted threshold gates, float inputs use their decimal spelling in the sum.
-- `MoveEvent`, `apply_move`, `to_dict`, `MoveEvent.from_dict`, and `replay(events, prefix=n)` support append-only serialisation and prefix replay.
+- `evaluate_conditioned(framework, conditioning_set=..., max_worlds=..., trace=...)` runs forward split-point cutset conditioning, **defaulting to $K_{\min}$** (`compute_min_conditioning_set`; `compute_fork_set` is also exported). `budget_undec` flags undecided arguments in omitted cones that may become decided under additional conditioning.
+- `result.labels` holds internal labels; `result.display_labels` holds $\operatorname{Ex}(H)$-guarded hub-committed labels (sound for sceptical selection). For weighted threshold gates, float inputs use their decimal spelling in the sum.
+- Dependency gates (`DEP_ALL`, `DEP_ANY`, `DEP_NONE`, `AT_LEAST`, `WSUM`) reference stable dependency-hub IDs ($\Delta_g \subseteq \mathcal{H}_{\mathrm{dep}}$), so 1-Hubs grow into rival hubs without rewiring.
+- `MoveEvent`, `apply_move`, `annotate_gate`, `to_dict`, `MoveEvent.from_dict`, and `replay(events, prefix=n)` support append-only serialisation and prefix replay.
 
-### Running Python verification
+### Running Python verification & benchmarks
 
 ```bash
-pytest
-pytest -m slow
+pytest -s
+pytest -m slow -s
 mypy src
-ruff check src tests
+ruff check src tests benchmarks
 ```
 
-Pass `-s` to `pytest` to print differential sweep counts (1,600 Theorem 1 graphs / 14,852 resolutions; 5,700 Theorem 2 graphs / 691,736 resolutions, with $K_{\min}$ verified against 14,684 valid conditioning sets and strictly smaller than $K_{\mathrm{fork}}$ on 27 graphs; and 4,550 clique-encoding probe graphs / 117,306 resolutions — all with zero discrepancies).
+For the comparative SAT and scaling benchmarks (install optional `python-sat`):
+
+```bash
+python -m pip install -e ".[dev,bench]"
+python benchmarks/run_benchmarks.py --seed 2026
+```
 
 ## Lean 4 mechanisation
 

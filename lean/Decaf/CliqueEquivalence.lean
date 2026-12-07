@@ -557,7 +557,7 @@ theorem feed_sources_dependency (hF : WellFormed F) {v : Fin n} {t : TreeNode F.
   cases he : t.feed p with
   | emitter => exact (he ▸ hp).1
   | hubGate => exact (he ▸ hp).2.1
-  | dependencyGate g => exact fun s hs => ((he ▸ hp).2.2.1 s hs).1
+  | dependencyGate g => exact fun s hs => (he ▸ hp).2.2.1 s hs
 
 theorem good_scoped {v : Fin n} (p : Nat) (q : HubTemplate) (s : Prior v)
     (rs : List (Prior v)) (beta : Fin (F.arity s.val) → Annotation rs.length)

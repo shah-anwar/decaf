@@ -460,6 +460,74 @@ theorem serialFork_strict_subset :
       ∃ u, forkSet serialFork u ∧ ¬ minConditioningSet serialFork u :=
   ⟨minConditioningSet_subset_forkSet, H_3, serialFork_H3_in_forkSet, serialFork_H3_not_in_min⟩
 
+/-- Witness that a dependency gate may read a multi-option rival dependency hub
+(preserving well-formedness when a 1-Hub acquires a rival). -/
+private def rivalArity (v : Fin 7) : Nat :=
+  if v.val = 3 then 2 else if v.val = 5 then 1 else 0
+
+private abbrev rivalPrior {v : Fin 7} (u : Fin 7) (h : u.val < v.val := by decide) : Prior v :=
+  ⟨u, h⟩
+
+private def rivalHub : HubNode rivalArity 3 where
+  options x := if x.val = 0 then rivalPrior 0 else rivalPrior 1
+  exhaustive := some (rivalPrior 2)
+  dependency := true
+  positive x := x.val == 0
+
+private def oneDepHub : HubNode rivalArity 5 where
+  options _ := rivalPrior 4
+  exhaustive := none
+  dependency := true
+  positive _ := true
+
+private abbrev rivalDepTarget : TreeNode rivalArity 6 :=
+  ⟨gateTree 1, fun _ => .dependencyGate ⟨.all, [(1, rivalPrior 3), (1, rivalPrior 5)]⟩⟩
+
+private def rivalNode (v : Fin 7) : Node rivalArity v :=
+  if h : (3 : Fin 7) = v then h ▸ Node.hub rivalHub
+  else if h : (5 : Fin 7) = v then h ▸ Node.hub oneDepHub
+  else if h : (6 : Fin 7) = v then h ▸ Node.tree rivalDepTarget
+  else .tree ⟨singletonTree, fun p => p.elim0⟩
+
+abbrev rivalDepGate : Framework 7 :=
+  ⟨rivalArity, rivalNode, fun v => v.val < 6⟩
+
+private theorem fin7_cases (v : Fin 7) :
+    v = 0 ∨ v = 1 ∨ v = 2 ∨ v = 3 ∨ v = 4 ∨ v = 5 ∨ v = 6 := by
+  have hv := v.isLt
+  simp only [Fin.ext_iff]
+  change v.val = 0 ∨ v.val = 1 ∨ v.val = 2 ∨ v.val = 3 ∨ v.val = 4 ∨ v.val = 5 ∨ v.val = 6
+  omega
+
+private theorem rival_local_leaf (v : Fin 7)
+    (hn : rivalDepGate.node v = .tree ⟨singletonTree, fun p => p.elim0⟩) :
+    rivalDepGate.LocalWellFormed v := by
+  unfold Framework.LocalWellFormed
+  rw [hn]
+  simp
+  exact fun p => p.elim0
+
+theorem rivalDepGate_wellFormed : WellFormed rivalDepGate := by
+  refine ⟨?_, by decide, by decide, by decide, by decide⟩
+  intro v
+  rcases fin7_cases v with rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact rival_local_leaf _ rfl
+  · exact rival_local_leaf _ rfl
+  · exact rival_local_leaf _ rfl
+  · change 0 < 2 ∧ (some (rivalPrior (v := 3) 2) = none ↔ 2 = 1) ∧
+      true = true ∧ (∀ p ∈ (Node.hub rivalHub).incoming, decide (p.val.val < 6) = true)
+    refine ⟨by decide, by simp, rfl, fun p _ => by have := p.property; simp only [decide_eq_true_eq]; omega⟩
+  · exact rival_local_leaf _ rfl
+  · change 0 < 1 ∧ (none = none ↔ 1 = 1) ∧
+      true = true ∧ (∀ p ∈ (Node.hub oneDepHub).incoming, decide (p.val.val < 6) = true)
+    refine ⟨by decide, by simp, rfl, fun p _ => by have := p.property; simp only [decide_eq_true_eq]; omega⟩
+  · change (∀ p : Fin 1, _) ∧ _ ∧ _ ∧ _
+    refine ⟨fun _ => ?_, gateTree_gate_fields 1, fun x hx => False.elim
+      (gateTree_no_helper 1 x hx), rfl⟩
+    refine ⟨by decide, by decide, ?_, rfl, rfl⟩
+    intro s hs
+    simp at hs
+    rcases hs with rfl | rfl <;> rfl
 
 end Decaf.Examples
 

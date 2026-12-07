@@ -18,11 +18,12 @@ __all__ = [
     "add_option",
     "add_reply",
     "add_rival",
+    "annotate_gate",
     "apply_move",
     "replay",
 ]
 
-MoveKind = Literal["reply", "dependency", "rival", "option", "gate"]
+MoveKind = Literal["reply", "dependency", "rival", "option", "gate", "annotate"]
 EdgeKind = Literal["attack", "reliance"]
 
 
@@ -193,6 +194,31 @@ def add_gate(
     )
 
 
+def annotate_gate(
+    framework: DeCAF, gate_id: str, option_id: str, value: str | bool
+) -> DeCAF:
+    """Append-only extension of a hub gate's partial value map for an unannotated option."""
+    gate = next((g for g in framework.gates if g.id == gate_id), None)
+    if gate is None or not isinstance(gate.template, HubTemplate) or gate.source_hub is None:
+        raise MoveError(f"annotate requires an existing hub gate: {gate_id!r}")
+    hub = next((h for h in framework.hubs if h.id == gate.source_hub), None)
+    if hub is None or option_id not in hub.options:
+        raise MoveError(f"option {option_id!r} does not belong to hub {gate.source_hub!r}")
+    if option_id in gate.beta:
+        raise MoveError(f"gate {gate_id!r} already annotates option {option_id!r}")
+    if not isinstance(value, bool):
+        dep = next((h for h in framework.hubs if h.id == value), None)
+        if dep is None or not dep.is_dependency:
+            raise MoveError(f"annotation must be a Boolean or dependency hub id: {value!r}")
+    updated = replace(gate, beta={**gate.beta, option_id: value})
+    return _admit(
+        replace(
+            framework,
+            gates=tuple(updated if old.id == gate_id else old for old in framework.gates),
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class MoveEvent:
     """One append-only transaction. ``to_dict`` produces its JSON wire record."""
@@ -210,6 +236,8 @@ class MoveEvent:
     arg_type: str | None = None
     edge_kind: EdgeKind | None = None
     spec: Gate | None = None
+    option_id: str | None = None
+    annotation_value: str | bool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "reliances", tuple(self.reliances))
@@ -249,13 +277,15 @@ class MoveEvent:
                 "weights": dict(self.spec.weights),
                 "threshold": self.spec.threshold,
             },
+            "option_id": self.option_id,
+            "annotation_value": self.annotation_value,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> MoveEvent:
         try:
             kind = data["kind"]
-            if kind not in ("reply", "dependency", "rival", "option", "gate"):
+            if kind not in ("reply", "dependency", "rival", "option", "gate", "annotate"):
                 raise ValueError("unknown move kind")
             edge_kind = data.get("edge_kind")
             if edge_kind not in (None, "attack", "reliance"):
@@ -265,6 +295,9 @@ class MoveEvent:
             hubs = data.get("new_1hubs", [])
             if not isinstance(hubs, list):
                 raise ValueError("new_1hubs must be an array")
+            raw_ann = data.get("annotation_value")
+            if raw_ann is not None and not isinstance(raw_ann, (bool, str)):
+                raise ValueError("annotation_value must be a Boolean, string, or null")
             return cls(
                 kind,
                 _required_str(data["arg_id"]),
@@ -279,6 +312,8 @@ class MoveEvent:
                 arg_type=_maybe_str(data.get("arg_type")),
                 edge_kind=edge_kind,
                 spec=spec,
+                option_id=_maybe_str(data.get("option_id")),
+                annotation_value=raw_ann,
             )
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise MoveError(f"invalid move record: {error}") from error
@@ -372,6 +407,12 @@ def apply_move(framework: DeCAF, event: MoveEvent) -> DeCAF:
         )
     if kind == "gate" and event.target_id is not None and event.edge_kind and event.spec:
         return add_gate(framework, event.arg_id, event.target_id, event.edge_kind, event.spec)
+    if (
+        kind == "annotate"
+        and event.option_id is not None
+        and event.annotation_value is not None
+    ):
+        return annotate_gate(framework, event.arg_id, event.option_id, event.annotation_value)
     if event.hub_id is not None:
         if kind == "dependency" and event.hub_type is not None:
             return add_dependency(framework, event.hub_id, event.arg_id, event.hub_type)

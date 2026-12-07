@@ -136,8 +136,7 @@ def LocalWellFormed (v : F.Vertex) : Prop :=
         t.tree.argument (t.tree.inputTarget p) = .gate
       | .dependencyGate g =>
         2 ≤ g.inputs.length ∧ (g.inputs.map Prod.snd).Nodup ∧
-        (∀ s ∈ g.inputs.map Prod.snd, (F.node s.val).isDependencyHub = true ∧ F.arity s.val = 1 ∧
-          ∀ x, F.emitterMap s.val x = true) ∧
+        (∀ s ∈ g.inputs.map Prod.snd, (F.node s.val).isDependencyHub = true) ∧
         t.tree.inputKind p = .virtualAttacker ∧
         t.tree.argument (t.tree.inputTarget p) = .gate) ∧
     (∀ x, t.tree.argument x = .gate →

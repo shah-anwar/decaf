@@ -117,9 +117,7 @@ class _Engine:
         gate = self.graph.gates[gate_id]
         template = gate.template
         if not isinstance(template, HubTemplate):
-            inputs = {
-                arg: state.emitters[self.graph.one_hubs[arg]] for arg in gate.dependencies
-            }
+            inputs = {hub_id: state.emitters[hub_id] for hub_id in gate.dependencies}
             return dependency_value(gate, inputs)
         source = gate.source_hub
         assert source is not None
@@ -255,14 +253,7 @@ def _has_immediate_fork(outgoing: Mapping[Vertex, tuple[Vertex, ...]], hub: Vert
     return False
 
 
-def compute_min_conditioning_set(framework: DeCAF, result: EvaluationResult) -> frozenset[str]:
-    """Find the unique minimum conditioning set from a per-hub result.
-
-    Immediate forks are mandatory. Any hub that branches and can reach a
-    mandatory hub is also forced by the conditioning laws. The passes over
-    the reduced multigraph take O(|H| * N) time and O(N) extra space.
-    """
-    outgoing = reduced_macro_graph(framework, result)
+def _min_conditioning_set(outgoing: dict[Vertex, tuple[Vertex, ...]]) -> frozenset[str]:
     selected = {
         vertex
         for vertex, targets in outgoing.items()
@@ -277,6 +268,16 @@ def compute_min_conditioning_set(framework: DeCAF, result: EvaluationResult) -> 
         if vertex[0] == "hub" and len(targets) >= 2 and reaches_selected[vertex]:
             selected.add(vertex)
     return frozenset(vertex[1] for vertex in selected)
+
+
+def compute_min_conditioning_set(framework: DeCAF, result: EvaluationResult) -> frozenset[str]:
+    """Find the unique least structural conditioning set from a per-hub result.
+
+    Immediate forks are mandatory. Any hub that branches and can reach a
+    mandatory hub is also forced by the conditioning laws. The passes over
+    the reduced multigraph take O(|H| * N) time and O(N) extra space.
+    """
+    return _min_conditioning_set(reduced_macro_graph(framework, result))
 
 
 def _check_hubs(graph: MacroGraph, hubs: Iterable[str]) -> frozenset[str]:
@@ -396,7 +397,11 @@ def _result(
     display = labels.copy()
     for name, hub in graph.hubs.items():
         current = states[name]
-        committed = len(current.clean) == 1 and current.clean == current.survivors
+        committed = (
+            len(current.clean) == 1
+            and current.clean == current.survivors
+            and current.exhaustive
+        )
         for arg in hub.options:
             if arg in current.survivors:
                 display[arg] = Label.IN if committed else Label.UNDEC
@@ -435,7 +440,7 @@ def evaluate_conditioned(
     max_worlds: int | None = None,
     trace: bool = False,
 ) -> EvaluationResult:
-    """Condition on the given hubs (the fork set when omitted).
+    """Condition on the given hubs (the unique minimum conditioning set K_min when omitted).
 
     The optional global budget counts completed component passes. A greedy
     subset whose baseline choice product fits is chosen per component.
@@ -446,7 +451,7 @@ def evaluate_conditioned(
     graph = engine.graph
     baseline = engine.baseline()
     requested = (
-        _forks(_reduce(graph, baseline.hubs))
+        _min_conditioning_set(_reduce(graph, baseline.hubs))
         if conditioning_set is None
         else _check_hubs(graph, conditioning_set)
     )

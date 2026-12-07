@@ -28,7 +28,8 @@ def _sample(rng):
     dependencies = []
     for i in range(rng.randint(2, 5)):
         arg = f"d{i}"
-        framework = add_dependency(framework, f"H{i}", arg, "fact")
+        hub_id = f"H{i}"
+        framework = add_dependency(framework, hub_id, arg, "fact")
         if dependencies and rng.random() < 0.4:
             framework = add_reply(framework, f"c{i}", arg, reliances=(f"H{rng.randrange(i)}",))
         elif rng.random() < 0.45:
@@ -43,7 +44,7 @@ def _sample(rng):
                 rng.choice(("attack", "reliance")),
                 Gate(name, rng.choice(BOOLEAN), dependencies=source),
             )
-        dependencies.append(arg)
+        dependencies.append(hub_id)
     live = ["y", "z"]
     for root in live:
         framework = add_reply(framework, root)

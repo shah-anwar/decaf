@@ -20,6 +20,7 @@ from .moves import (
     add_option,
     add_reply,
     add_rival,
+    annotate_gate,
     apply_move,
     replay,
 )
@@ -73,6 +74,7 @@ __all__ = [
     "add_option",
     "add_reply",
     "add_rival",
+    "annotate_gate",
     "apply_move",
     "compute_fork_set",
     "compute_min_conditioning_set",

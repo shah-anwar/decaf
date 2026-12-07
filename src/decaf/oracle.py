@@ -43,27 +43,26 @@ class OracleResult:
 
 def _gate_truth(
     gate: Gate,
-    accepted: Mapping[str, bool],
     choices: Mapping[str, Choice],
     emitters: Mapping[str, bool],
     completions: Mapping[_Pair, bool],
 ) -> bool:
     match gate.template:
         case DependencyTemplate.DEP_ALL:
-            return all(accepted[arg] for arg in gate.dependencies)
+            return all(emitters[hub_id] for hub_id in gate.dependencies)
         case DependencyTemplate.DEP_ANY:
-            return any(accepted[arg] for arg in gate.dependencies)
+            return any(emitters[hub_id] for hub_id in gate.dependencies)
         case DependencyTemplate.DEP_NONE:
-            return not any(accepted[arg] for arg in gate.dependencies)
+            return not any(emitters[hub_id] for hub_id in gate.dependencies)
         case DependencyTemplate.AT_LEAST:
             assert gate.threshold is not None
-            return sum(accepted[arg] for arg in gate.dependencies) >= gate.threshold
+            return sum(emitters[hub_id] for hub_id in gate.dependencies) >= gate.threshold
         case DependencyTemplate.WSUM:
             assert gate.threshold is not None
             threshold = gate.threshold
             if isinstance(threshold, float):
-                return _weighted_total(gate, accepted) >= Fraction(str(threshold))
-            return _weighted_total(gate, accepted) >= threshold
+                return _weighted_total(gate, emitters) >= Fraction(str(threshold))
+            return _weighted_total(gate, emitters) >= threshold
 
     assert gate.source_hub is not None
     choice = choices[gate.source_hub]
@@ -124,7 +123,7 @@ def _completions(
                         and all(emitters[source] for source in emitter_reliances[name])
                         and (
                             gate is None
-                            or _gate_truth(gate, accepted, choices, emitters, completions)
+                            or _gate_truth(gate, choices, emitters, completions)
                         )
                     )
                     continue
@@ -196,7 +195,7 @@ def enumerate_resolutions(
                 (gate.id, arg) for arg in hubs[gate.source_hub].options if arg not in gate.beta
             )
         else:
-            before.extend(("arg", arg) for arg in gate.dependencies)
+            before.extend(("hub", hub_id) for hub_id in gate.dependencies)
 
     strict = [(edge.source, edge.target) for edge in framework.attacks if not edge.mutual]
     mutual = [

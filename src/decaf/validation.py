@@ -38,9 +38,7 @@ def _finite_number(value: object) -> bool:
     return type(value) is int or (type(value) is float and isfinite(value))
 
 
-def _validate_gate(
-    gate: Gate, hubs: Mapping[HubId, Hub], one_hubs: Mapping[ArgId, HubId]
-) -> None:
+def _validate_gate(gate: Gate, hubs: Mapping[HubId, Hub]) -> None:
     if isinstance(gate.template, HubTemplate):
         if gate.source_hub is None or gate.source_hub not in hubs:
             raise WellFormednessError(f"gate {gate.id!r} has an invalid source hub")
@@ -68,9 +66,9 @@ def _validate_gate(
     if (
         len(inputs) < 2
         or len(inputs) != len(gate.dependencies)
-        or not inputs <= one_hubs.keys()
+        or any(hub_id not in hubs or not hubs[hub_id].is_dependency for hub_id in inputs)
     ):
-        raise WellFormednessError(f"gate {gate.id!r} needs at least two distinct 1-Hub members")
+        raise WellFormednessError(f"gate {gate.id!r} needs at least two distinct dependency hubs")
     if gate.template is DependencyTemplate.WSUM:
         if set(gate.weights) != inputs or not _finite_number(gate.threshold):
             raise WellFormednessError(
@@ -91,11 +89,14 @@ def _extended_forest(
     arguments: frozenset[ArgId],
     attacks: tuple[AttackEdge, ...],
     gate_links: tuple[AttackEdge, ...],
+    membership: Mapping[ArgId, HubId],
 ) -> tuple[dict[ArgId, tuple[ArgId, ...]], dict[ArgId, ArgId]]:
     arcs = {(edge.source, edge.target): edge for edge in attacks}
     if len(arcs) != len(attacks):
         raise WellFormednessError("Forest law: duplicate directed attack")
     neighbours: dict[ArgId, list[ArgId]] = {arg: [] for arg in arguments}
+    mutual_neighbours: dict[ArgId, list[ArgId]] = {arg: [] for arg in arguments}
+    directed_non_mutual: list[tuple[ArgId, ArgId]] = []
     pairs: set[frozenset[ArgId]] = set()
     for edge in (*attacks, *gate_links):
         source, target = edge.source, edge.target
@@ -104,6 +105,8 @@ def _extended_forest(
         reverse = arcs.get((target, source))
         if edge.mutual != (reverse is not None and reverse.mutual):
             raise WellFormednessError("Forest law: mutual attacks require two marked arcs")
+        if not edge.mutual:
+            directed_non_mutual.append((source, target))
         pair = frozenset((source, target))
         if pair in pairs:
             if not edge.mutual:
@@ -112,6 +115,32 @@ def _extended_forest(
         pairs.add(pair)
         neighbours[source].append(target)
         neighbours[target].append(source)
+        if edge.mutual:
+            mutual_neighbours[source].append(target)
+            mutual_neighbours[target].append(source)
+
+    # Contract mutual-rebut clusters: a rooted directional reply tree has at most
+    # one outgoing non-mutual attack per mutual cluster, giving a unique sink cluster.
+    cluster_of: dict[ArgId, ArgId] = {}
+    for arg in sorted(arguments):
+        if arg in cluster_of:
+            continue
+        cluster_of[arg] = arg
+        stack = [arg]
+        while stack:
+            current = stack.pop()
+            for nb in mutual_neighbours[current]:
+                if nb not in cluster_of:
+                    cluster_of[nb] = arg
+                    stack.append(nb)
+
+    cluster_out: dict[ArgId, int] = dict.fromkeys(set(cluster_of.values()), 0)
+    for source, _target in directed_non_mutual:
+        cluster_out[cluster_of[source]] += 1
+        if cluster_out[cluster_of[source]] > 1:
+            raise WellFormednessError(
+                "Forest law: extended reply tree is not directionally rooted"
+            )
 
     tree_of: dict[ArgId, ArgId] = {}
     trees: dict[ArgId, tuple[ArgId, ...]] = {}
@@ -129,6 +158,11 @@ def _extended_forest(
                     members.append(neighbour)
         if degree != 2 * (len(members) - 1):
             raise WellFormednessError("Forest law: cycle in the extended reply forest")
+        for arg in members:
+            if arg in membership and cluster_out[cluster_of[arg]] != 0:
+                raise WellFormednessError(
+                    "Channel law: options and exhaustiveness must lie at the root of their tree"
+                )
         trees[root] = tuple(members)
     return trees, tree_of
 
@@ -197,7 +231,7 @@ def validate(framework: DeCAF) -> MacroGraph:
         membership.update(dict.fromkeys(options, hub.id))
 
     for gate in gates.values():
-        _validate_gate(gate, hubs, one_hubs)
+        _validate_gate(gate, hubs)
     gate_links = []
     emitter_feeds = []
     if len(set(framework.reliances)) != len(framework.reliances):
@@ -223,7 +257,7 @@ def validate(framework: DeCAF) -> MacroGraph:
             exits[edge.source] += 1
     if any(count != 1 for count in exits.values()):
         raise WellFormednessError("Channel law: each gate needs exactly one outgoing edge")
-    trees, tree_of = _extended_forest(arguments, framework.attacks, tuple(gate_links))
+    trees, tree_of = _extended_forest(arguments, framework.attacks, tuple(gate_links), membership)
 
     outgoing: dict[Vertex, list[Vertex]] = {("tree", root): [] for root in trees}
     outgoing.update({("hub", hub): [] for hub in hubs})
@@ -250,8 +284,8 @@ def validate(framework: DeCAF) -> MacroGraph:
                 if isinstance(source, str):
                     outgoing[("hub", source)].append(target)
         else:
-            for arg in gate.dependencies:
-                outgoing[("hub", one_hubs[arg])].append(target)
+            for hub_id in gate.dependencies:
+                outgoing[("hub", hub_id)].append(target)
     for vertex, targets in outgoing.items():
         if vertex not in dependency_side and any(
             target in dependency_side for target in targets

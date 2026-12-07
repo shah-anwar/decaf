@@ -22,6 +22,8 @@ from decaf import (
     add_option,
     add_reply,
     add_rival,
+    annotate_gate,
+    apply_move,
     compute_fork_set,
     compute_min_conditioning_set,
     conditioning_conditions,
@@ -31,6 +33,8 @@ from decaf import (
     evaluate_oracle,
     explain,
     is_conditioning_set,
+    is_read_once,
+    render_text,
     replay,
     validate,
 )
@@ -173,7 +177,7 @@ def test_minimum_conditioning_set_closes_branches_upstream_of_a_fork(branching):
     exact = evaluate_conditioned(framework, minimum)
     assert exact.labels == evaluate_oracle(framework).labels
     assert base.labels["y"] is Label.UNDEC and exact.labels["y"] is Label.OUT
-    assert evaluate_conditioned(framework).conditioning_set == {"X", "H_3"}
+    assert evaluate_conditioned(framework).conditioning_set == minimum
 
 
 def test_minimum_conditioning_set_counts_parallel_feeds_as_an_immediate_fork():
@@ -192,7 +196,7 @@ def test_minimum_conditioning_set_counts_parallel_feeds_as_an_immediate_fork():
     assert is_conditioning_set(framework, base, ()) is False
 
 
-def test_gate_mappings_and_strict_one_hub_input():
+def test_gate_mappings_and_dependency_hub_inputs():
     base = add_dependency(add_dependency(DeCAF(), "D", "d", "fact"), "E", "e", "fact")
     base = add_option(add_reply(base, "y"), "H", "x", hub_type="choice")
     for bad_beta, message in [
@@ -202,8 +206,8 @@ def test_gate_mappings_and_strict_one_hub_input():
     ]:
         with pytest.raises(MoveError, match=message):
             add_gate(base, "g", "y", "attack", Gate("g", HubTemplate.ALL, "H", bad_beta))
-    for bad in (("x", "e"), ("d", "d"), ("d",)):
-        with pytest.raises(MoveError, match="1-Hub members"):
+    for bad in (("H", "E"), ("D", "D"), ("D",), ("d", "e")):
+        with pytest.raises(MoveError, match="dependency hubs"):
             add_gate(
                 base,
                 "g",
@@ -220,8 +224,8 @@ def test_gate_mappings_and_strict_one_hub_input():
             Gate(
                 "g",
                 DependencyTemplate.WSUM,
-                dependencies=("d", "e"),
-                weights={"d": -1, "e": 1},
+                dependencies=("D", "E"),
+                weights={"D": -1, "E": 1},
                 threshold=0,
             ),
         )
@@ -231,14 +235,17 @@ def test_gate_mappings_and_strict_one_hub_input():
             "g",
             "y",
             "attack",
-            Gate("g", DependencyTemplate.AT_LEAST, dependencies=("d", "e"), threshold=2.5),
+            Gate("g", DependencyTemplate.AT_LEAST, dependencies=("D", "E"), threshold=2.5),
         )
+    # Append-only rival growth on a 1-Hub referenced by a dependency gate stays valid.
     with_gate = add_gate(
-        base, "g", "y", "attack", Gate("g", DependencyTemplate.DEP_ALL, dependencies=("d", "e"))
+        base, "g", "y", "attack", Gate("g", DependencyTemplate.DEP_ALL, dependencies=("D", "E"))
     )
-    with pytest.raises(MoveError, match="1-Hub members"):
-        add_rival(with_gate, "D", "r", False, exhaustiveness_id="eps")
-    assert "r" not in with_gate.arguments and "eps" not in with_gate.arguments
+    assert evaluate(with_gate).labels["y"] is Label.OUT
+    grown = add_rival(with_gate, "D", "r", False, exhaustiveness_id="eps")
+    assert evaluate(grown).labels == evaluate_oracle(grown).labels
+    assert evaluate(grown).labels["y"] is Label.UNDEC
+    assert evaluate(add_reply(grown, "rebut_d", "d")).labels["y"] is Label.IN
 
 
 def test_atomic_dependency_rejection_and_immutable_inputs():
@@ -312,3 +319,136 @@ def test_oracle_counts_all_undefined_entries_and_strict_orientations():
     assert {world.orientations for world in worlds} == {(("a", "r"),), (("r", "a"),)}
     with pytest.raises(DecafError, match="exceed the cap"):
         list(enumerate_resolutions(base, max_resolutions=11))
+
+
+def test_directional_reply_forest_rejects_non_rooted_trees():
+    # B <- A -> C is an undirected tree but cannot be built by single-target replies.
+    non_rooted = DeCAF({"A", "B", "C"}, (AttackEdge("A", "B"), AttackEdge("A", "C")))
+    with pytest.raises(WellFormednessError, match="directionally rooted"):
+        validate(non_rooted)
+    # p1 <- u <-> v -> p2 also has a mutual cluster with two outgoing non-mutual attacks.
+    bad_cluster = DeCAF(
+        {"p1", "p2", "u", "v"},
+        (
+            AttackEdge("u", "p1"),
+            AttackEdge("v", "p2"),
+            AttackEdge("u", "v", True),
+            AttackEdge("v", "u", True),
+        ),
+    )
+    with pytest.raises(WellFormednessError, match="directionally rooted"):
+        validate(bad_cluster)
+    # Hub option x mutually rebutted by y which attacks p cannot be the root of its tree.
+    bad_option_root = DeCAF(
+        {"x", "y", "p"},
+        (AttackEdge("x", "y", True), AttackEdge("y", "x", True), AttackEdge("y", "p")),
+        (Hub("H", ("x",), "choice"),),
+    )
+    with pytest.raises(WellFormednessError, match="root of their tree"):
+        validate(bad_option_root)
+
+
+def test_annotate_gate_move_is_append_only_and_replayable():
+    framework = add_dependency(DeCAF(), "D", "d", "fact")
+    framework = add_option(framework, "H", "x1", hub_type="choice")
+    framework = add_option(framework, "H", "x2", exhaustiveness_id="eh")
+    framework = add_reply(framework, "y")
+    framework = add_gate(
+        framework, "g", "y", "attack", Gate("g", HubTemplate.ALL, "H", {"x1": True, "x2": True})
+    )
+    assert evaluate(framework).labels["y"] is Label.OUT
+    # Adding x3 leaves beta_g(x3) undefined, turning g and y UNDEC.
+    framework = add_option(framework, "H", "x3")
+    assert evaluate(framework).labels["y"] is Label.UNDEC
+    # Append-only Annotate fills the missing entry without rewriting earlier links.
+    annotated = annotate_gate(framework, "g", "x3", "D")
+    assert evaluate(annotated).labels["y"] is Label.OUT
+    # Overwriting an existing annotation is forbidden.
+    with pytest.raises(MoveError, match="already annotates"):
+        annotate_gate(annotated, "g", "x1", False)
+    # MoveEvent round-trip and replay.
+    event = MoveEvent("annotate", "g", option_id="x3", annotation_value="D")
+    assert MoveEvent.from_dict(event.to_dict()) == event
+    assert apply_move(framework, event) == annotated
+
+
+def test_display_label_requires_exhaustiveness():
+    framework = add_option(DeCAF(), "H", "x1", hub_type="choice")
+    framework = add_option(framework, "H", "x2", exhaustiveness_id="eh")
+    framework = add_reply(framework, "defeat_x2", "x2")
+    # With unattacked exhaustiveness, unique clean survivor x1 is display-IN.
+    clean = evaluate(framework)
+    assert clean.display_labels["x1"] is Label.IN
+    assert clean.display_labels["x2"] is Label.OUT
+    # Challenging exhaustiveness permits c_sigma(H) = bot, so display_labels[x1] is UNDEC.
+    challenged = evaluate(add_reply(framework, "missing_opt", "eh"))
+    assert challenged.labels["x1"] is Label.IN
+    assert challenged.display_labels["x1"] is Label.UNDEC
+
+
+def test_well_founded_explanation_avoids_mutual_rebut_cycle_and_tags_undec_causes():
+    # A <-> B with C -> B: grounded labels are A=IN, B=OUT, C=IN.
+    # Alphabetically A < C, so unranked min() would explain B=OUT via A (circular).
+    framework = add_reply(DeCAF(), "A")
+    framework = add_reply(framework, "B", "A", mutual=True)
+    framework = add_reply(framework, "C", "B")
+    res = evaluate(framework)
+    assert (res.labels["A"], res.labels["B"], res.labels["C"]) == (Label.IN, Label.OUT, Label.IN)
+    tree = explain(framework, res, "A")
+    text = render_text(tree)
+    assert "open mutual rebut" not in text
+    assert "C holds" in text
+
+    def collect_reasons(node):
+        out = {node.reason}
+        for child in node.children:
+            out |= collect_reasons(child)
+        return out
+
+    # Verify distinct UNDEC causes are tagged explicitly.
+    open_rebut = add_reply(add_reply(DeCAF(), "u"), "v", "u", mutual=True)
+    assert "open mutual rebut" in collect_reasons(explain(open_rebut, evaluate(open_rebut), "u"))
+
+    competing = add_option(add_option(add_reply(DeCAF(), "y"), "H", "x1", hub_type="choice"), "H", "x2", exhaustiveness_id="eh")
+    competing = add_gate(competing, "g", "y", "attack", Gate("g", HubTemplate.ALL, "H", {"x1": True}))
+    reasons = collect_reasons(explain(competing, evaluate(competing), "y"))
+    assert {"competing hub choices", "undefined annotation"} <= reasons
+
+    challenged_eps = add_reply(
+        add_gate(
+            add_option(add_option(add_reply(DeCAF(), "y"), "H", "x1", hub_type="choice"), "H", "x2", exhaustiveness_id="eh"),
+            "g",
+            "y",
+            "attack",
+            Gate("g", HubTemplate.PRESENCE, "H"),
+        ),
+        "omit",
+        "eh",
+    )
+    assert "challenged exhaustiveness" in collect_reasons(
+        explain(challenged_eps, evaluate(challenged_eps), "y")
+    )
+
+    uncertain_dep = add_reply(
+        add_reply(add_dependency(DeCAF(), "D", "d", "fact"), "r", "d", mutual=True),
+        "m",
+        reliances=("D",),
+    )
+    assert "uncertain dependency" in collect_reasons(
+        explain(uncertain_dep, evaluate(uncertain_dep), "m")
+    )
+
+
+def test_read_once_complete_bipartite_ktt_has_zero_conditioning_set():
+    # K_{t,t} read-once witness: t binary dependency hubs emitting to t independent trees.
+    t = 4
+    framework = DeCAF()
+    for i in range(t):
+        framework = add_dependency(framework, f"D{i}", f"d{i}", "fact")
+        framework = add_rival(framework, f"D{i}", f"r{i}", False, exhaustiveness_id=f"e{i}")
+    for j in range(t):
+        framework = add_reply(framework, f"t{j}", reliances=tuple(f"D{i}" for i in range(t)))
+    base = evaluate(framework)
+    assert is_read_once(framework, base)
+    assert compute_min_conditioning_set(framework, base) == frozenset()
+    assert base.labels == evaluate_oracle(framework).labels

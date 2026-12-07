@@ -1,4 +1,4 @@
-"""Backward explanations of argument labels using fixed connectives."""
+"""Well-founded backward explanations of argument labels using fixed connectives."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from .errors import DecafError
 from .evaluate import evaluate, evaluate_conditioned
+from .flatten import _grounded_with_ranks
 from .templates import is_resolution_template, option_value
 from .types import (
     Choice,
@@ -21,6 +22,8 @@ from .types import (
 from .validation import validate
 
 __all__ = ["ExplanationTree", "explain", "render_text"]
+
+_Node = tuple[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +45,7 @@ class _Walk:
         self.emitters: Mapping[str, Label] = base.emitter_labels
         self.values: Mapping[str, Label] = base.template_values
         self.states: Mapping[str, HubState] = base.hub_states
+        self.budget_undec: frozenset[str] = base.budget_undec if run is None else frozenset()
         self.choices: Mapping[str, Choice] = {}
         if run is not None:
             self.labels = {**self.labels, **run.labels}
@@ -58,6 +62,50 @@ class _Walk:
         for link in framework.reliances:
             self.links[link.target].append(link.source)
 
+        # Compute per-tree grounded justification ranks so every OUT witness
+        # has strictly lower rank, guaranteeing acyclic well-founded traces.
+        tree_attacks: dict[str, list[tuple[_Node, _Node]]] = {
+            root: [] for root in graph.trees
+        }
+        tree_gates: dict[str, list[str]] = {root: [] for root in graph.trees}
+        tree_emitters: dict[str, set[str]] = {root: set() for root in graph.trees}
+        tree_helpers: dict[str, list[_Node]] = {root: [] for root in graph.trees}
+        for edge in framework.attacks:
+            root = graph.tree_of[edge.source]
+            tree_attacks[root].append((("arg", edge.source), ("arg", edge.target)))
+        for gate in framework.gates:
+            root = graph.tree_of[gate.id]
+            tree_gates[root].append(gate.id)
+            tree_attacks[root].append((("virtual", gate.id), ("arg", gate.id)))
+        for link in framework.reliances:
+            root = graph.tree_of[link.target]
+            if link.source in graph.gates:
+                helper = ("gate reliance", link.source)
+                tree_helpers[root].append(helper)
+                tree_attacks[root].append((("arg", link.source), helper))
+            else:
+                helper = ("emitter reliance", link.source)
+                tree_emitters[root].add(link.source)
+            tree_attacks[root].append((helper, ("arg", link.target)))
+
+        self.ranks: dict[str, int] = {}
+        for root, members in graph.trees.items():
+            fixed: dict[_Node, Label] = {
+                ("emitter reliance", source): self.emitters[source].complement()
+                for source in tree_emitters[root]
+            }
+            for gate_id in tree_gates[root]:
+                fixed[("virtual", gate_id)] = self.values[gate_id].complement()
+            arguments = [("arg", arg) for arg in members]
+            _, local_ranks = _grounded_with_ranks(
+                (*arguments, *tree_helpers[root], *fixed),
+                tree_attacks[root],
+                fixed,
+            )
+            for arg in members:
+                if ("arg", arg) in local_ranks:
+                    self.ranks[arg] = local_ranks[("arg", arg)]
+
     def argument(self, arg: str, seen: frozenset[str] = frozenset()) -> ExplanationTree:
         label = self.labels[arg]
         if arg in seen:
@@ -66,14 +114,27 @@ class _Walk:
         attacks = sorted(self.attacks[arg])
         links = sorted(self.links[arg])
         gate = self.gates.get(arg)
-        cases = [(source, "attack") for source, _ in attacks if self.labels[source] is Label.IN]
-        cases += [
-            (source, "reliance") for source in links if self.support_label(source) is Label.OUT
-        ]
         if label is Label.OUT:
+            my_rank = self.ranks.get(arg)
+            cases: list[tuple[int, str, str]] = []
+            for source, _ in attacks:
+                if self.labels[source] is Label.IN:
+                    src_rank = self.ranks.get(source)
+                    if my_rank is None or (src_rank is not None and src_rank < my_rank):
+                        cases.append((src_rank if src_rank is not None else 0, "attack", source))
+            for source in links:
+                if self.support_label(source) is Label.OUT:
+                    if source in self.gates:
+                        src_rank = self.ranks.get(source)
+                        if my_rank is None or (src_rank is not None and src_rank < my_rank):
+                            cases.append(
+                                (src_rank if src_rank is not None else 0, "reliance", source)
+                            )
+                    else:
+                        cases.append((0, "reliance", source))
             if gate is not None and self.values[arg] is Label.OUT:
-                cases.append((arg, "criterion"))
-            source, kind = min(cases)
+                cases.append((0, "criterion", arg))
+            _, kind, source = min(cases)
             if kind == "criterion":
                 return ExplanationTree(arg, label, "argument", (self.criterion(arg, seen),))
             cause = (
@@ -84,7 +145,7 @@ class _Walk:
             )
 
         children = []
-        if gate is not None:
+        if gate is not None and (label is Label.IN or self.values[arg] is Label.UNDEC):
             children.append(self.criterion(arg, seen))
         for source, mutual in attacks:
             if label is Label.UNDEC and self.labels[source] is not Label.UNDEC:
@@ -97,7 +158,10 @@ class _Walk:
         for source in links:
             if label is Label.IN or self.support_label(source) is Label.UNDEC:
                 cause = self.support(source, seen)
-                children.append(ExplanationTree(source, cause.label, "reliance", (cause,)))
+                kind = "uncertain dependency" if label is Label.UNDEC and source not in self.gates else "reliance"
+                children.append(ExplanationTree(source, cause.label, kind, (cause,)))
+        if label is Label.UNDEC and arg in self.budget_undec:
+            children.append(ExplanationTree(arg, Label.UNDEC, "budget incomplete"))
         return ExplanationTree(arg, label, "argument", tuple(children))
 
     def support_label(self, source: str) -> Label:
@@ -117,14 +181,7 @@ class _Walk:
         gate = self.gates[arg]
         label = self.values[arg]
         if gate.source_hub is None:
-            children = []
-            for dependency in sorted(gate.dependencies):
-                hub = next(
-                    hub
-                    for hub in self.hubs.values()
-                    if hub.is_one_hub and hub.options[0] == dependency
-                )
-                children.append(self.support(hub.id, seen))
+            children = [self.support(hub_id, seen) for hub_id in sorted(gate.dependencies)]
             return ExplanationTree(
                 arg, label, "criterion", tuple(children), gate.template.value
             )
@@ -152,6 +209,8 @@ class _Walk:
         beta = hub.beta if gate_id is None else self.gates[gate_id].beta
         assert beta is not None
         children = []
+        if not fixed and label is Label.UNDEC and len(current.survivors) >= 2:
+            children.append(ExplanationTree(hub.id, Label.UNDEC, "competing hub choices"))
         for arg in sorted(hub.options):
             if arg not in current.survivors:
                 children.append(
@@ -203,10 +262,13 @@ class _Walk:
                 fixed and self.choices[hub.id] is None and current.survivors
             ):
                 standing = self.argument(hub.exhaustiveness, seen)
+                reason = (
+                    "challenged exhaustiveness"
+                    if standing.label is not Label.IN
+                    else "exhaustiveness"
+                )
                 children.append(
-                    ExplanationTree(
-                        hub.exhaustiveness, standing.label, "exhaustiveness", (standing,)
-                    )
+                    ExplanationTree(hub.exhaustiveness, standing.label, reason, (standing,))
                 )
         return (ExplanationTree(hub.id, label, "hub", tuple(children)),)
 
@@ -237,7 +299,9 @@ def explain(framework: DeCAF, result: EvaluationResult, arg: str) -> Explanation
             evidence = _Walk(framework, base, run).argument(arg)
             branches.append(ExplanationTree(arg, evidence.label, "world", (*choices, evidence)))
     if not branches:
-        return _Walk(framework, base, None).argument(arg)
+        return _Walk(framework, result, None).argument(arg)
+    if result.labels[arg] is Label.UNDEC and arg in result.budget_undec:
+        branches.append(ExplanationTree(arg, Label.UNDEC, "budget incomplete"))
     return ExplanationTree(arg, result.labels[arg], "conditioned", tuple(branches))
 
 
@@ -265,7 +329,7 @@ def render_text(tree: ExplanationTree, names: Mapping[str, str] | None = None) -
                     else "is open"
                 )
                 return f"the objection {name} {relation}" + evidence(children[0])
-            case "reliance":
+            case "reliance" | "uncertain dependency":
                 source = children[0]
                 source_name = glossary.get(source.subject, source.subject)
                 verb = (
@@ -297,6 +361,14 @@ def render_text(tree: ExplanationTree, names: Mapping[str, str] | None = None) -
                 return f"{name} {status[node.reason]}" + suffix
             case "exhaustiveness":
                 return f"the option list {name} is {node.label}" + evidence(children[0])
+            case "challenged exhaustiveness":
+                return (
+                    f"exhaustiveness {name} is challenged ({node.label})" + evidence(children[0])
+                )
+            case "competing hub choices":
+                return f"{name} has multiple surviving options"
+            case "budget incomplete":
+                return f"{name} may become decided under additional conditioning"
             case "open mutual rebut":
                 return f"the mutual rebut with {name} remains open"
             case "undefined annotation":

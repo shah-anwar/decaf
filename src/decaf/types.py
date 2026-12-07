@@ -108,8 +108,8 @@ class Gate:
     template: HubTemplate | DependencyTemplate
     source_hub: HubId | None = None
     beta: Mapping[ArgId, HubId | bool] = field(default_factory=dict)
-    dependencies: tuple[ArgId, ...] = ()
-    weights: Mapping[ArgId, int | float] = field(default_factory=dict)
+    dependencies: tuple[HubId, ...] = ()
+    weights: Mapping[HubId, int | float] = field(default_factory=dict)
     threshold: int | float | None = None
 
     def __post_init__(self) -> None:

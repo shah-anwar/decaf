@@ -83,12 +83,13 @@ def _clique_encoding(framework):
     for gate in framework.gates:
         if gate.source_hub is None:
             assert gate.template in BOOLEAN_DEPENDENCIES
+            dep_emitters = [emitters[hub_id] for hub_id in gate.dependencies]
             if gate.template is DependencyTemplate.DEP_ALL:
-                and_into(gate.dependencies, gate.id, gate.id)
+                and_into(dep_emitters, gate.id, gate.id)
             elif gate.template is DependencyTemplate.DEP_ANY:
-                or_into(gate.dependencies, gate.id, f"none_Delta({gate.id})")
+                or_into(dep_emitters, gate.id, f"none_Delta({gate.id})")
             else:
-                nor(gate.dependencies, gate.id)
+                nor(dep_emitters, gate.id)
             continue
 
         options = hubs[gate.source_hub].options
@@ -394,7 +395,7 @@ def _mixed_sample(rng, *, reconvergent, choice_count):
         "dep",
         dep_target,
         rng.choice(("attack", "reliance")),
-        Gate("dep", rng.choice(BOOLEAN_DEPENDENCIES), dependencies=("d1", "d2")),
+        Gate("dep", rng.choice(BOOLEAN_DEPENDENCIES), dependencies=("D1", "D2")),
     )
 
     dynamic_target = options["H2"][0] if not reconvergent and choice_count == 2 else "y"
