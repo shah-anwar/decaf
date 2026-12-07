@@ -889,6 +889,7 @@ def _paired_speedup(other: list[float], base: list[float]) -> dict[str, float]:
         "iqr_x": round(qs[2] - qs[0], 2),
         "min_x": round(min(ratios), 2),
         "max_x": round(max(ratios), 2),
+        "win_rate_pct": round(100.0 * sum(r > 1.0 for r in ratios) / max(1, len(ratios)), 1),
     }
 
 

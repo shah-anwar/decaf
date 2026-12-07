@@ -360,17 +360,22 @@ def _choose_subset(
     states: Mapping[str, HubState],
     budget: int,
 ) -> dict[str, set[Vertex]]:
+    """Select the longest topological prefix whose component pass bound fits `budget`.
+
+    Stopping at the first prefix exceeding `budget` guarantees nested selection
+    (B1 <= B2 => K(B1) <= K(B2)), which pairs with precision monotonicity
+    (Theorem 2(1)) for monotonic anytime refinement under increasing pass budgets.
+    """
     widths = {hub: len(states[hub].worlds) for hub in cones}
-    if prod(widths.values()) <= budget:
-        return dict(cones)
     chosen: dict[str, set[Vertex]] = {}
     for hub, cone in cones.items():
         candidate = {**chosen, hub: cone}
         passes = sum(
             prod(widths[name] for name in group) for group, _ in _components(candidate)
         )
-        if passes <= budget:
-            chosen = candidate
+        if passes > budget:
+            break
+        chosen = candidate
     return chosen
 
 
@@ -442,8 +447,9 @@ def evaluate_conditioned(
 ) -> EvaluationResult:
     """Condition on the given hubs (the unique minimum conditioning set K_min when omitted).
 
-    The optional global budget counts completed component passes. A greedy
-    subset whose baseline choice product fits is chosen per component.
+    The optional global budget counts completed component passes. A nested
+    topological prefix whose baseline component-product sum fits the budget is
+    selected globally, guaranteeing K(B1) <= K(B2) for all B1 <= B2.
     """
     if max_worlds is not None and (type(max_worlds) is not int or max_worlds < 0):
         raise DecafError("max_worlds must be a non-negative integer or None")
@@ -470,42 +476,42 @@ def evaluate_conditioned(
         for kind, name in graph.topological_order
         if kind == "hub" and name in requested
     }
-    for group, cones in _components(requested_cones):
-        remaining = None if max_worlds is None else max_worlds - count
-        selected = (
-            cones if remaining is None else _choose_subset(cones, baseline.hubs, remaining)
+    selected_cones = (
+        requested_cones
+        if max_worlds is None
+        else _choose_subset(requested_cones, baseline.hubs, max_worlds)
+    )
+    for hub, cone in requested_cones.items():
+        if hub not in selected_cones:
+            omitted.update(cone)
+    for subgroup, subcones in _components(selected_cones):
+        chosen = frozenset(subgroup)
+        used.update(chosen)
+        cone = set().union(*subcones.values())
+        order = tuple(sorted(cone, key=position.__getitem__))
+        consensus: tuple[dict[str, Label], dict[str, Label], dict[str, Label]] = (
+            {},
+            {},
+            {},
         )
-        for hub in set(group) - selected.keys():
-            omitted.update(cones[hub])
-        # Removing choices can split a previously overlapping component.
-        for subgroup, subcones in _components(selected):
-            chosen = frozenset(subgroup)
-            used.update(chosen)
-            cone = set().union(*subcones.values())
-            order = tuple(sorted(cone, key=position.__getitem__))
-            consensus: tuple[dict[str, Label], dict[str, Label], dict[str, Label]] = (
-                {},
-                {},
-                {},
-            )
-            for i, run in enumerate(engine.sweep(order, chosen, baseline)):
-                label_run = run.labels.maps[0]
-                emitter_run = run.emitters.maps[0]
-                value_run = run.values.maps[0]
-                for output, source in zip(
-                    consensus, (label_run, emitter_run, value_run), strict=True
-                ):
-                    _merge(output, source, i == 0)
-                if trace:
-                    traces.append(
-                        WorldTrace(
-                            run.choices, label_run, emitter_run, value_run, run.hubs.maps[0]
-                        )
+        for i, run in enumerate(engine.sweep(order, chosen, baseline)):
+            label_run = run.labels.maps[0]
+            emitter_run = run.emitters.maps[0]
+            value_run = run.values.maps[0]
+            for output, source in zip(
+                consensus, (label_run, emitter_run, value_run), strict=True
+            ):
+                _merge(output, source, i == 0)
+            if trace:
+                traces.append(
+                    WorldTrace(
+                        run.choices, label_run, emitter_run, value_run, run.hubs.maps[0]
                     )
-                count += 1
-            labels.update(consensus[0])
-            emitters.update(consensus[1])
-            values.update(consensus[2])
+                )
+            count += 1
+        labels.update(consensus[0])
+        emitters.update(consensus[1])
+        values.update(consensus[2])
     return _result(
         graph,
         labels,

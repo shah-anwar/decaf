@@ -333,3 +333,63 @@ def test_three_hub_chained_reconvergence():
         f"{stats['valid_sets']} valid sets checked for containment, "
         f"{stats['strict_savings']} graphs with strict savings over K_fork, 0 discrepancies"
     )
+
+
+def test_pass_budget_is_nested_and_monotone():
+    """Verify B1 <= B2 => K(B1) <= K(B2) and monotonic label refinement under pass budgets."""
+    # Case 1: heterogeneous overlapping widths (H1:3, H2:3, H3:2) that broke greedy skip-ahead.
+    fw1 = add_reply(add_reply(DeCAF(), "y1"), "y2")
+    for hub, arity in (("H1", 3), ("H2", 3), ("H3", 2)):
+        for j in range(arity):
+            fw1 = add_option(
+                fw1,
+                hub,
+                f"{hub}_{j}",
+                hub_type="choice",
+                exhaustiveness_id=f"e_{hub}" if j == 1 else None,
+            )
+    for hub, target, arity in (("H1", "y1", 3), ("H2", "y1", 3), ("H1", "y2", 3), ("H3", "y2", 2)):
+        for j in range(arity):
+            beta = {f"{hub}_{r}": (r == j) for r in range(arity)}
+            fw1 = add_gate(
+                fw1,
+                f"g_{hub}_{target}_{j}",
+                target,
+                "attack",
+                Gate(f"g_{hub}_{target}_{j}", HubTemplate.ALL, hub, beta),
+            )
+
+    # Case 2: two disjoint reconvergent cones (ensuring multi-component budgets stay nested).
+    fw2 = add_reply(add_reply(DeCAF(), "z1"), "z2")
+    for hub, target, arity in (("A", "z1", 3), ("B", "z2", 2)):
+        for j in range(arity):
+            fw2 = add_option(
+                fw2,
+                hub,
+                f"{hub}_{j}",
+                hub_type="choice",
+                exhaustiveness_id=f"e_{hub}" if j == 1 else None,
+            )
+        for j in range(arity):
+            beta = {f"{hub}_{r}": (r == j) for r in range(arity)}
+            fw2 = add_gate(
+                fw2,
+                f"g_{hub}_{j}",
+                target,
+                "attack",
+                Gate(f"g_{hub}_{j}", HubTemplate.ALL, hub, beta),
+            )
+
+    for fw, max_b in ((fw1, 20), (fw2, 8)):
+        prev_k = frozenset()
+        prev_labels = evaluate(fw).labels
+        for budget in range(max_b + 1):
+            res = evaluate_conditioned(fw, max_worlds=budget)
+            assert res.world_count <= budget
+            assert prev_k <= res.conditioning_set, (budget, prev_k, res.conditioning_set)
+            for arg, prev_lbl in prev_labels.items():
+                if prev_lbl is not Label.UNDEC:
+                    assert res.labels[arg] is prev_lbl, (budget, arg, prev_lbl, res.labels[arg])
+            prev_k = res.conditioning_set
+            prev_labels = res.labels
+        assert prev_labels == evaluate_conditioned(fw).labels
