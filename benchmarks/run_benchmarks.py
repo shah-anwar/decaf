@@ -139,15 +139,66 @@ def environment_info(reps: int) -> dict[str, object]:
     }
 
 
-def _median_ms(reps: int, fn: Callable[..., T], *args: object, **kwargs: object) -> tuple[float, T]:
-    """Run 1 warm-up call + `reps` timed calls; return (median_ms, result)."""
+def _median_iqr_ms(
+    reps: int, fn: Callable[..., T], *args: object, **kwargs: object
+) -> tuple[float, float, T]:
+    """Run 1 warm-up call + `reps` timed calls; return (median_ms, rep_iqr_ms, result)."""
     res = fn(*args, **kwargs)
     times: list[float] = []
     for _ in range(reps):
         t0 = time.perf_counter()
         res = fn(*args, **kwargs)
         times.append((time.perf_counter() - t0) * 1000.0)
-    return statistics.median(times), res
+    qs = (
+        statistics.quantiles(times, n=4)
+        if len(times) >= 4
+        else [min(times), statistics.median(times), max(times)]
+    )
+    return statistics.median(times), qs[2] - qs[0], res
+
+
+def _median_ms(reps: int, fn: Callable[..., T], *args: object, **kwargs: object) -> tuple[float, T]:
+    """Run 1 warm-up call + `reps` timed calls; return (median_ms, result)."""
+    med, _, res = _median_iqr_ms(reps, fn, *args, **kwargs)
+    return med, res
+
+
+def _median_split_ms(
+    reps: int,
+    fn: Callable[..., tuple[float, float, T]],
+    *args: object,
+    **kwargs: object,
+) -> tuple[float, float, float, float, float, T]:
+    """Warm up and repeat a (encode_ms, solve_ms, result) callable.
+
+    Returns (med_full, med_encode, med_solve, rep_iqr_full, rep_iqr_solve, result).
+    """
+    _, _, res = fn(*args, **kwargs)
+    encs: list[float] = []
+    slvs: list[float] = []
+    fulls: list[float] = []
+    for _ in range(reps):
+        e_ms, s_ms, res = fn(*args, **kwargs)
+        encs.append(e_ms)
+        slvs.append(s_ms)
+        fulls.append(e_ms + s_ms)
+
+    def _iqr(xs: list[float]) -> float:
+        qs = (
+            statistics.quantiles(xs, n=4)
+            if len(xs) >= 4
+            else [min(xs), statistics.median(xs), max(xs)]
+        )
+        return qs[2] - qs[0]
+
+    return (
+        statistics.median(fulls),
+        statistics.median(encs),
+        statistics.median(slvs),
+        _iqr(fulls),
+        _iqr(slvs),
+        res,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -813,14 +864,17 @@ def profile_theorem2_corpus() -> dict[str, object]:
     }
 
 
-def _stats(xs: list[float]) -> dict[str, float]:
+def _stats(xs: list[float], rep_iqrs: list[float] | None = None) -> dict[str, float]:
     qs = statistics.quantiles(xs, n=4) if len(xs) >= 4 else [min(xs), statistics.median(xs), max(xs)]
-    return {
+    out = {
         "median_ms": round(statistics.median(xs), 3),
         "iqr_ms": round(qs[2] - qs[0], 3),
         "mean_ms": round(statistics.mean(xs), 3),
         "max_ms": round(max(xs), 3),
     }
+    if rep_iqrs is not None:
+        out["median_rep_iqr_ms"] = round(statistics.median(rep_iqrs), 3)
+    return out
 
 
 def _paired_speedup(other: list[float], base: list[float]) -> dict[str, float]:
@@ -839,12 +893,18 @@ def _paired_speedup(other: list[float], base: list[float]) -> dict[str, float]:
 
 
 def bench_head_to_head(seed: int, count: int, reps: int) -> dict[str, object]:
-    """Compare all 7 baselines on 80 seeded 3-hub Boolean reconvergent frameworks."""
+    """Compare all baselines on 80 seeded 3-hub Boolean reconvergent frameworks.
+
+    Reports both symmetric end-to-end regimes (automatic K_min discovery + conditioning
+    vs. encode+solve SAT) and prepared regimes (given K_min vs. solve-only SAT), plus
+    within-instance repetition IQRs.
+    """
     rng = random.Random(seed)
     metrics: dict[str, list[float]] = {
         k: []
         for k in (
             "per_hub",
+            "k_min_e2e",
             "k_min",
             "k_fork",
             "oracle",
@@ -859,6 +919,22 @@ def bench_head_to_head(seed: int, count: int, reps: int) -> dict[str, object]:
             "clique_enum",
         )
     }
+    rep_iqrs: dict[str, list[float]] = {
+        k: []
+        for k in (
+            "per_hub",
+            "k_min_e2e",
+            "k_min",
+            "k_fork",
+            "oracle",
+            "sat_full",
+            "sat_full_solve",
+            "sat_target",
+            "clique_sat_full",
+            "clique_sat_solve",
+            "clique_sat_target",
+        )
+    }
     lost_labels = 0
     decidable_labels = 0
     kmin_worlds: list[int] = []
@@ -867,51 +943,54 @@ def bench_head_to_head(seed: int, count: int, reps: int) -> dict[str, object]:
 
     for idx in range(count):
         fw = make_mixed_reconvergent_sample(rng, n_hubs=3)
-        ms_base, base = _median_ms(reps, evaluate, fw)
+        ms_base, iq_base, base = _median_iqr_ms(reps, evaluate, fw)
+        ms_e2e, iq_e2e, r_e2e = _median_iqr_ms(reps, evaluate_conditioned, fw)
         kf = compute_fork_set(fw, base)
         km = compute_min_conditioning_set(fw, base)
-        ms_km, r_km = _median_ms(reps, evaluate_conditioned, fw, km)
-        ms_kf, r_kf = _median_ms(reps, evaluate_conditioned, fw, kf)
-        ms_or, r_or = _median_ms(reps, evaluate_oracle, fw)
+        ms_km, iq_km, r_km = _median_iqr_ms(reps, evaluate_conditioned, fw, km)
+        ms_kf, iq_kf, r_kf = _median_iqr_ms(reps, evaluate_conditioned, fw, kf)
+        ms_or, iq_or, r_or = _median_iqr_ms(reps, evaluate_oracle, fw)
 
         # Direct DeCAF SAT (encode + solve split)
-        enc_d, slv_d = [], []
-        r_sf: dict[str, Label] = {}
-        evaluate_sat_split(fw)  # warm-up
-        for _ in range(reps):
-            e_ms, s_ms, r_sf = evaluate_sat_split(fw)
-            enc_d.append(e_ms)
-            slv_d.append(s_ms)
-        ms_so, _ = _median_ms(reps, evaluate_sat, fw, target="y")
+        ms_sf, ms_se, ms_ss, iq_sf, iq_ss, r_sf = _median_split_ms(reps, evaluate_sat_split, fw)
+        ms_so, iq_so, _ = _median_iqr_ms(reps, evaluate_sat, fw, target="y")
 
         # Competitive SAT-based pure-Dung clique solver (encode + solve split)
-        enc_c, slv_c = [], []
-        r_cs: dict[str, Label] = {}
-        evaluate_clique_sat_split(fw)  # warm-up
-        for _ in range(reps):
-            e_ms, s_ms, r_cs = evaluate_clique_sat_split(fw)
-            enc_c.append(e_ms)
-            slv_c.append(s_ms)
-        ms_cst, _ = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f, target="y")[2])
+        ms_cf, ms_ce, ms_cs, iq_cf, iq_cs, r_cs = _median_split_ms(
+            reps, evaluate_clique_sat_split, fw
+        )
+        ms_cst, iq_cst, _ = _median_iqr_ms(
+            reps, lambda f=fw: evaluate_clique_sat_split(f, target="y")[2]
+        )
 
         # Verify 100% agreement across ALL exact solvers (including display_labels == Clique-SAT!)
-        assert r_km.labels == r_kf.labels == r_or.labels == r_sf
-        assert r_km.display_labels == r_cs
+        assert r_e2e.labels == r_km.labels == r_kf.labels == r_or.labels == r_sf
+        assert r_e2e.display_labels == r_km.display_labels == r_cs
 
         metrics["per_hub"].append(ms_base)
+        rep_iqrs["per_hub"].append(iq_base)
+        metrics["k_min_e2e"].append(ms_e2e)
+        rep_iqrs["k_min_e2e"].append(iq_e2e)
         metrics["k_min"].append(ms_km)
+        rep_iqrs["k_min"].append(iq_km)
         metrics["k_fork"].append(ms_kf)
+        rep_iqrs["k_fork"].append(iq_kf)
         metrics["oracle"].append(ms_or)
-        metrics["sat_full_encode"].append(statistics.median(enc_d))
-        metrics["sat_full_solve"].append(statistics.median(slv_d))
-        metrics["sat_full"].append(statistics.median(e + s for e, s in zip(enc_d, slv_d, strict=True)))
+        rep_iqrs["oracle"].append(iq_or)
+        metrics["sat_full_encode"].append(ms_se)
+        metrics["sat_full_solve"].append(ms_ss)
+        rep_iqrs["sat_full_solve"].append(iq_ss)
+        metrics["sat_full"].append(ms_sf)
+        rep_iqrs["sat_full"].append(iq_sf)
         metrics["sat_target"].append(ms_so)
-        metrics["clique_sat_encode"].append(statistics.median(enc_c))
-        metrics["clique_sat_solve"].append(statistics.median(slv_c))
-        metrics["clique_sat_full"].append(
-            statistics.median(e + s for e, s in zip(enc_c, slv_c, strict=True))
-        )
+        rep_iqrs["sat_target"].append(iq_so)
+        metrics["clique_sat_encode"].append(ms_ce)
+        metrics["clique_sat_solve"].append(ms_cs)
+        rep_iqrs["clique_sat_solve"].append(iq_cs)
+        metrics["clique_sat_full"].append(ms_cf)
+        rep_iqrs["clique_sat_full"].append(iq_cf)
         metrics["clique_sat_target"].append(ms_cst)
+        rep_iqrs["clique_sat_target"].append(iq_cst)
         kmin_worlds.append(r_km.world_count)
         kfork_worlds.append(r_kf.world_count)
         oracle_resolutions.append(r_or.resolution_count)
@@ -932,36 +1011,63 @@ def bench_head_to_head(seed: int, count: int, reps: int) -> dict[str, object]:
     return {
         "count": count,
         "matched_subset_count": 20,
-        "per_hub": _stats(metrics["per_hub"]),
+        "per_hub": _stats(metrics["per_hub"], rep_iqrs["per_hub"]),
         "per_hub_lost_decidable_pct": round(100.0 * lost_labels / max(1, decidable_labels), 2),
-        "k_min": {**_stats(metrics["k_min"]), "mean_worlds": round(statistics.mean(kmin_worlds), 2)},
-        "k_fork": {**_stats(metrics["k_fork"]), "mean_worlds": round(statistics.mean(kfork_worlds), 2)},
+        "k_min_e2e": {
+            **_stats(metrics["k_min_e2e"], rep_iqrs["k_min_e2e"]),
+            "mean_worlds": round(statistics.mean(kmin_worlds), 2),
+        },
+        "k_min": {
+            **_stats(metrics["k_min"], rep_iqrs["k_min"]),
+            "mean_worlds": round(statistics.mean(kmin_worlds), 2),
+        },
+        "k_fork": {
+            **_stats(metrics["k_fork"], rep_iqrs["k_fork"]),
+            "mean_worlds": round(statistics.mean(kfork_worlds), 2),
+        },
         "oracle": {
-            **_stats(metrics["oracle"]),
+            **_stats(metrics["oracle"], rep_iqrs["oracle"]),
             "mean_resolutions": round(statistics.mean(oracle_resolutions), 2),
         },
         "sat_full": {
-            **_stats(metrics["sat_full"]),
+            **_stats(metrics["sat_full"], rep_iqrs["sat_full"]),
             "median_encode_ms": round(statistics.median(metrics["sat_full_encode"]), 3),
             "median_solve_ms": round(statistics.median(metrics["sat_full_solve"]), 3),
         },
-        "sat_target": _stats(metrics["sat_target"]),
+        "sat_full_solve": _stats(metrics["sat_full_solve"], rep_iqrs["sat_full_solve"]),
+        "sat_target": _stats(metrics["sat_target"], rep_iqrs["sat_target"]),
         "clique_sat_full": {
-            **_stats(metrics["clique_sat_full"]),
+            **_stats(metrics["clique_sat_full"], rep_iqrs["clique_sat_full"]),
             "median_encode_ms": round(statistics.median(metrics["clique_sat_encode"]), 3),
             "median_solve_ms": round(statistics.median(metrics["clique_sat_solve"]), 3),
         },
-        "clique_sat_target": _stats(metrics["clique_sat_target"]),
+        "clique_sat_solve": _stats(metrics["clique_sat_solve"], rep_iqrs["clique_sat_solve"]),
+        "clique_sat_target": _stats(metrics["clique_sat_target"], rep_iqrs["clique_sat_target"]),
+        "paired_speedup_e2e": {
+            "clique_sat_full": _paired_speedup(metrics["clique_sat_full"], metrics["k_min_e2e"]),
+            "sat_full": _paired_speedup(metrics["sat_full"], metrics["k_min_e2e"]),
+            "oracle": _paired_speedup(metrics["oracle"], metrics["k_min_e2e"]),
+        },
+        "paired_speedup_prepared": {
+            "clique_sat_solve": _paired_speedup(metrics["clique_sat_solve"], metrics["k_min"]),
+            "sat_full_solve": _paired_speedup(metrics["sat_full_solve"], metrics["k_min"]),
+        },
         "paired_speedup_over_k_min": {
             "clique_sat_full": _paired_speedup(metrics["clique_sat_full"], metrics["k_min"]),
             "sat_full": _paired_speedup(metrics["sat_full"], metrics["k_min"]),
             "oracle": _paired_speedup(metrics["oracle"], metrics["k_min"]),
         },
         "matched_n20": {
+            "k_min_e2e": _stats(metrics["k_min_e2e"][:20]),
             "k_min": _stats(metrics["k_min"][:20]),
             "sat_full": _stats(metrics["sat_full"][:20]),
+            "sat_full_solve": _stats(metrics["sat_full_solve"][:20]),
             "clique_sat_full": _stats(metrics["clique_sat_full"][:20]),
+            "clique_sat_solve": _stats(metrics["clique_sat_solve"][:20]),
             "clique_enum": _stats(metrics["clique_enum"]),
+            "paired_speedup_enum_over_k_min_e2e": _paired_speedup(
+                metrics["clique_enum"], metrics["k_min_e2e"][:20]
+            ),
             "paired_speedup_enum_over_k_min": _paired_speedup(
                 metrics["clique_enum"], metrics["k_min"][:20]
             ),
@@ -977,10 +1083,13 @@ class SerialRow:
     k_fork_worlds: int
     k_min_worlds: int
     k_fork_ms: float
+    k_min_e2e_ms: float
     k_min_ms: float
     sat_full_ms: float
+    sat_solve_ms: float
     sat_target_ms: float
     clique_sat_full_ms: float
+    clique_sat_solve_ms: float
     speedup_kmin_over_kfork: float
 
 
@@ -991,13 +1100,16 @@ def bench_serial_fork_feeders(reps: int) -> list[dict[str, object]]:
         base = evaluate(fw)
         kf = compute_fork_set(fw, base)
         km = compute_min_conditioning_set(fw, base)
+        t_kmin_e2e, r_e2e = _median_ms(reps, evaluate_conditioned, fw)
         t_kmin, r_kmin = _median_ms(reps, evaluate_conditioned, fw, km)
         t_kfork, r_kfork = _median_ms(reps, evaluate_conditioned, fw, kf)
-        assert r_kmin.labels == r_kfork.labels and r_kmin.labels["y"] is OUT
-        t_sat_full, r_sat = _median_ms(reps, evaluate_sat, fw)
+        assert r_e2e.labels == r_kmin.labels == r_kfork.labels and r_kmin.labels["y"] is OUT
+        t_sat_full, _, t_sat_solve, _, _, r_sat = _median_split_ms(reps, evaluate_sat_split, fw)
         assert r_sat == r_kmin.labels
         t_sat_one, _ = _median_ms(reps, evaluate_sat, fw, target="y")
-        t_csat, r_csat = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f)[2])
+        t_csat, _, t_csat_solve, _, _, r_csat = _median_split_ms(
+            reps, evaluate_clique_sat_split, fw
+        )
         assert r_csat == r_kmin.display_labels
         rows.append(
             asdict(
@@ -1008,11 +1120,14 @@ def bench_serial_fork_feeders(reps: int) -> list[dict[str, object]]:
                     k_fork_worlds=r_kfork.world_count,
                     k_min_worlds=r_kmin.world_count,
                     k_fork_ms=round(t_kfork, 3),
+                    k_min_e2e_ms=round(t_kmin_e2e, 3),
                     k_min_ms=round(t_kmin, 3),
                     sat_full_ms=round(t_sat_full, 3),
+                    sat_solve_ms=round(t_sat_solve, 3),
                     sat_target_ms=round(t_sat_one, 3),
                     clique_sat_full_ms=round(t_csat, 3),
-                    speedup_kmin_over_kfork=round(t_kfork / max(t_kmin, 1e-6), 1),
+                    clique_sat_solve_ms=round(t_csat_solve, 3),
+                    speedup_kmin_over_kfork=round(t_kfork / max(t_kmin_e2e, 1e-6), 1),
                 )
             )
         )
@@ -1024,12 +1139,16 @@ def bench_read_once_ktt(reps: int) -> list[dict[str, object]]:
     for t in (4, 8, 12, 16, 20):
         fw = make_read_once_ktt(t)
         t_eval, res = _median_ms(reps, evaluate, fw)
+        t_e2e, res_e2e = _median_ms(reps, evaluate_conditioned, fw)
         assert is_read_once(fw, res)
         assert compute_min_conditioning_set(fw, res) == frozenset()
-        t_sat_full, r_sat = _median_ms(reps, evaluate_sat, fw)
+        assert res_e2e.labels == res.labels
+        t_sat_full, _, t_sat_solve, _, _, r_sat = _median_split_ms(reps, evaluate_sat_split, fw)
         assert r_sat == res.labels
         t_sat_one, _ = _median_ms(reps, evaluate_sat, fw, target="tree0")
-        t_csat, r_csat = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f)[2])
+        t_csat, _, t_csat_solve, _, _, r_csat = _median_split_ms(
+            reps, evaluate_clique_sat_split, fw
+        )
         assert r_csat == res.display_labels
         rows.append(
             {
@@ -1039,9 +1158,12 @@ def bench_read_once_ktt(reps: int) -> list[dict[str, object]]:
                 "treewidth_lower_bound": t,
                 "k_min_size": 0,
                 "per_hub_exact_ms": round(t_eval, 3),
+                "k_min_e2e_ms": round(t_e2e, 3),
                 "sat_full_ms": round(t_sat_full, 3),
+                "sat_solve_ms": round(t_sat_solve, 3),
                 "sat_target_ms": round(t_sat_one, 3),
                 "clique_sat_full_ms": round(t_csat, 3),
+                "clique_sat_solve_ms": round(t_csat_solve, 3),
             }
         )
     return rows
@@ -1055,18 +1177,24 @@ def bench_diamonds_and_budget(reps: int) -> dict[str, object]:
             base = evaluate(fw)
             km = compute_min_conditioning_set(fw, base)
             cand_bound = prod(len(base.hub_states[h].worlds) for h in km)
+            t_kmin_e2e, res_e2e = _median_ms(reps, evaluate_conditioned, fw)
             t_kmin, res = _median_ms(reps, evaluate_conditioned, fw, km)
+            assert res_e2e.labels == res.labels
             peak_kb: float | None = None
             if c == 10:
                 tracemalloc.start()
-                evaluate_conditioned(fw, km)
+                evaluate_conditioned(fw)
                 _, peak = tracemalloc.get_traced_memory()
                 tracemalloc.stop()
                 peak_kb = round(peak / 1024.0, 1)
-            t_sat_full, r_sat = _median_ms(reps, evaluate_sat, fw)
+            t_sat_full, _, t_sat_solve, _, _, r_sat = _median_split_ms(
+                reps, evaluate_sat_split, fw
+            )
             assert r_sat == res.labels
             t_sat_one, _ = _median_ms(reps, evaluate_sat, fw, target=f"y{c - 1}")
-            t_csat, r_csat = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f)[2])
+            t_csat, _, t_csat_solve, _, _, r_csat = _median_split_ms(
+                reps, evaluate_clique_sat_split, fw
+            )
             assert r_csat == res.display_labels
             row_d: dict[str, object] = {
                 "c": c,
@@ -1075,10 +1203,13 @@ def bench_diamonds_and_budget(reps: int) -> dict[str, object]:
                 "k_min_size": len(km),
                 "candidate_bound": cand_bound,
                 "admissible_worlds": res.world_count,
+                "k_min_e2e_ms": round(t_kmin_e2e, 3),
                 "k_min_ms": round(t_kmin, 3),
                 "sat_full_ms": round(t_sat_full, 3),
+                "sat_solve_ms": round(t_sat_solve, 3),
                 "sat_target_ms": round(t_sat_one, 3),
                 "clique_sat_full_ms": round(t_csat, 3),
+                "clique_sat_solve_ms": round(t_csat_solve, 3),
             }
             if peak_kb is not None:
                 row_d["k_min_peak_kb"] = peak_kb
@@ -1113,9 +1244,10 @@ def bench_clinical_scenarios(reps: int) -> list[dict[str, object]]:
         t_base, base = _median_ms(reps, evaluate, fw)
         kf = compute_fork_set(fw, base)
         km = compute_min_conditioning_set(fw, base)
+        t_kmin_e2e, r_e2e = _median_ms(reps, evaluate_conditioned, fw)
         t_kmin, r_kmin = _median_ms(reps, evaluate_conditioned, fw, km)
         t_kfork, r_kfork = _median_ms(reps, evaluate_conditioned, fw, kf)
-        assert r_kmin.labels == r_kfork.labels
+        assert r_e2e.labels == r_kmin.labels == r_kfork.labels
         oracle = evaluate_oracle(fw)
         assert r_kmin.labels == oracle.labels
 
@@ -1124,16 +1256,20 @@ def bench_clinical_scenarios(reps: int) -> list[dict[str, object]]:
         )
         has_wsum = any(g.template is DependencyTemplate.WSUM for g in fw.gates)
         sat_full_ms: float | None = None
+        sat_solve_ms: float | None = None
         if not has_wsum:
-            t_sf, r_sf = _median_ms(reps, evaluate_sat, fw)
+            t_sf, _, t_ss, _, _, r_sf = _median_split_ms(reps, evaluate_sat_split, fw)
             assert r_sf == r_kmin.labels
             sat_full_ms = round(t_sf, 3)
+            sat_solve_ms = round(t_ss, 3)
 
         clique_sat_ms: float | None = None
+        clique_sat_solve_ms: float | None = None
         if sc.boolean_only:
-            t_cs, r_cs = _median_ms(reps, lambda f=fw: evaluate_clique_sat_split(f)[2])
+            t_cs, _, t_css, _, _, r_cs = _median_split_ms(reps, evaluate_clique_sat_split, fw)
             assert r_cs == r_kmin.display_labels
             clique_sat_ms = round(t_cs, 3)
+            clique_sat_solve_ms = round(t_css, 3)
 
         rows.append(
             {
@@ -1147,9 +1283,12 @@ def bench_clinical_scenarios(reps: int) -> list[dict[str, object]]:
                 "resolutions": oracle.resolution_count,
                 "per_hub_lost_labels": lost,
                 "per_hub_ms": round(t_base, 3),
+                "k_min_e2e_ms": round(t_kmin_e2e, 3),
                 "k_min_ms": round(t_kmin, 3),
                 "sat_full_ms": sat_full_ms,
+                "sat_solve_ms": sat_solve_ms,
                 "clique_sat_ms": clique_sat_ms,
+                "clique_sat_solve_ms": clique_sat_solve_ms,
             }
         )
     return rows

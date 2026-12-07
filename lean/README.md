@@ -36,7 +36,12 @@ info: Decaf/MainTheorems.lean:8:0: 'Decaf.fork_set_exact' depends on axioms: [pr
 info: Decaf/MainTheorems.lean:9:0: 'Decaf.minConditioningSet_is_conditioning_set' depends on axioms: [propext, Classical.choice, Quot.sound]
 info: Decaf/MainTheorems.lean:10:0: 'Decaf.minConditioningSet_subset' depends on axioms: [propext, Classical.choice, Quot.sound]
 info: Decaf/MainTheorems.lean:11:0: 'Decaf.theorem3_clique_preferred_equivalence' depends on axioms: [propext, Classical.choice, Quot.sound]
-✔ [26/28] Built Decaf (831ms)
+info: Decaf/MainTheorems.lean:12:0: 'Decaf.display_exact_selection' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: Decaf/MainTheorems.lean:13:0: 'Decaf.theorem3_conditioned_all_arguments' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: Decaf/MainTheorems.lean:14:0: 'Decaf.theorem3_minConditioningSet_all_arguments' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: Decaf/MainTheorems.lean:15:0: 'Decaf.admissibleWorld_realizable' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: Decaf/MainTheorems.lean:16:0: 'Decaf.conditioning_monotone' depends on axioms: [propext, Classical.choice, Quot.sound]
+✔ [26/28] Built Decaf (881ms)
 Build completed successfully (28 jobs).
 ```
 
@@ -59,6 +64,7 @@ Build completed successfully (28 jobs).
 | Appendix A.8 | `lemma_A8_feasibility` | [Exactness.lean](Decaf/Exactness.lean) |
 | Appendix A.9 | `Framework.completion`, `lemma_A9_extension` | [Exactness.lean](Decaf/Exactness.lean) |
 | Corollary A.1 (World Feasibility) | `admissibleWorld_realizable` | [Exactness.lean](Decaf/Exactness.lean) |
+| Precision Monotonicity (anytime refinement) | `conditioning_monotone` | [Exactness.lean](Decaf/Exactness.lean) |
 | Theorem 2(1) | `theorem2_sound` | [Soundness.lean](Decaf/Soundness.lean) |
 | Theorem 2(2) | `theorem2_exact`, `read_once_exact`, `fork_set_exact` | [Exactness.lean](Decaf/Exactness.lean) |
 | Fork set validity | `forkSet_is_conditioning_set` | [Conditioning.lean](Decaf/Conditioning.lean) |
@@ -81,7 +87,7 @@ In the well-formed Figure 3 variant `serialFork`, both feeds into the discharge 
 
 ## Module sizes
 
-Counts include comments and blank lines. The Lean sources contain 6629 lines.
+Counts include comments and blank lines. The Lean sources contain 6710 lines.
 
 | File | Lines | Content |
 | --- | ---: | --- |
@@ -91,13 +97,13 @@ Counts include comments and blank lines. The Lean sources contain 6629 lines.
 | [Tree.lean](Decaf/Tree.lean) | 548 | Grounded and strictly resolved extended reply trees |
 | [Syntax.lean](Decaf/Syntax.lean) | 182 | Typed hubs, extended trees and the topological multigraph |
 | [Semantics.lean](Decaf/Semantics.lean) | 175 | Per-hub evaluation, joint choice resolutions and conditioned runs |
-| [Soundness.lean](Decaf/Soundness.lean) | 245 | Theorem 2(1) and run refinement |
+| [Soundness.lean](Decaf/Soundness.lean) | 305 | Theorem 2(1), run refinement, and subset refinement (`run_refines_subset`) |
 | [Conditioning.lean](Decaf/Conditioning.lean) | 462 | Multiplicity-sensitive paths, independence, separation, fork sets and the minimum conditioning set |
-| [Exactness.lean](Decaf/Exactness.lean) | 1371 | Local realizability, feasibility, extension, world-feasibility corollary and Theorem 2(2) |
+| [Exactness.lean](Decaf/Exactness.lean) | 1391 | Local realizability, feasibility, extension, world-feasibility corollary, precision monotonicity (`conditioning_monotone`), and Theorem 2(2) |
 | [Dung.lean](Decaf/Dung.lean) | 365 | Admissibility, preferred extensions, stability and SCC decomposition |
 | [CliqueEquivalence.lean](Decaf/CliqueEquivalence.lean) | 2167 | Pure-Dung encoding, three-valued equivalence, and exact sceptical selection for all arguments |
 | [Examples.lean](Decaf/Examples.lean) | 533 | Figure 3, strict fork-set inclusion witness, and rival-hub dependency gate witness |
-| [MainTheorems.lean](Decaf/MainTheorems.lean) | 16 | Public imports and axiom audit |
+| [MainTheorems.lean](Decaf/MainTheorems.lean) | 17 | Public imports and axiom audit |
 
 ## Checked statements
 
@@ -107,6 +113,9 @@ Decaf.theorem2_sound {n : Nat} {F : Decaf.Framework n} (hF : Decaf.WellFormed F)
 Decaf.theorem2_exact {n : Nat} {F : Decaf.Framework n} (hF : Decaf.WellFormed F) {K : F.HubSet}
   (hK : Decaf.IsConditioningSet F K) (u : F.Argument) (b : Bool) :
   Decaf.Label.inGamma b (F.conditionedLabel K u) ↔ ∃ σ, F.resLabel σ u = b
+Decaf.conditioning_monotone {n : Nat} {F : Decaf.Framework n} (hF : Decaf.WellFormed F)
+  {K₁ K₂ : F.HubSet} (hsub : ∀ v, K₁ v → K₂ v) (u : F.Argument) :
+  Decaf.Label.refines (F.conditionedLabel K₂ u) (F.conditionedLabel K₁ u)
 Decaf.read_once_exact {n : Nat} {F : Decaf.Framework n} (hF : Decaf.WellFormed F) (hro : Decaf.IsReadOnce F)
   (u : F.Argument) (b : Bool) : Decaf.Label.inGamma b (F.perHubLabel u) ↔ ∃ σ, F.resLabel σ u = b
 Decaf.forkSet_is_conditioning_set {n : Nat} (F : Decaf.Framework n) : Decaf.IsConditioningSet F (Decaf.forkSet F)

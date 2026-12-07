@@ -203,6 +203,66 @@ theorem run_refines_at (hF : WellFormed F) (K : F.HubSet) (w : F.World)
 termination_by v.val
 decreasing_by all_goals first | exact (h.options _).property | exact e.property | exact s.property
 
+theorem run_refines_subset (hF : WellFormed F) {K₁ K₂ : F.HubSet}
+    (hsub : ∀ v, K₁ v → K₂ v) (w : F.World)
+    (hw : F.admissibleWorld K₂ w) (v : F.Vertex) :
+    (∀ c ∈ F.runChoices K₂ w v, c ∈ F.runChoices K₁ w v) ∧
+    (∀ idx, refines ((F.runAt K₂ w v).label idx) ((F.runAt K₁ w v).label idx)) := by
+  classical
+  cases he : F.node v with
+  | hub h =>
+    refine ⟨?_, ?_⟩
+    · intro c hc
+      rw [F.runChoices_hub he, Hub.mem_choices] at hc ⊢
+      apply Hub.W_refines _ _ hc
+      · intro x
+        exact (run_refines_subset hF hsub w hw (h.options x).val).2 0
+      · cases hx : h.exhaustive with
+        | none => exact refines_refl _
+        | some e => exact (run_refines_subset hF hsub w hw e.val).2 0
+    · intro idx
+      rw [runAt, he, runAt, he]
+      exact refines_refl _
+  | tree t =>
+    refine ⟨?_, ?_⟩
+    · intro c hc
+      rw [runChoices, runAt, he] at hc
+      cases hc
+    · intro idx
+      by_cases hi : idx < t.tree.size
+      · let x : t.tree.Vertex := ⟨idx, hi⟩
+        change refines ((F.runAt K₂ w v).label x.val) ((F.runAt K₁ w v).label x.val)
+        rw [F.runAt_tree he, F.runAt_tree he]
+        apply tree_refines
+        intro p
+        apply F.feed_refines
+        intro s hs
+        have hh := F.tree_source_hub hF he p s hs
+        obtain ⟨c, hc⟩ := F.runChoices_nonempty (K := K₂) (w := w) hh
+        obtain ⟨d, hd⟩ := F.runChoices_nonempty (K := K₁) (w := w) hh
+        have ih := (run_refines_subset hF hsub w hw s.val).1
+        simp only [readChoices]
+        refine ⟨?_, ?_, ?_⟩
+        · split
+          · simp
+          · exact fun hz => by simp [hz] at hc
+        · split
+          · simp
+          · exact fun hz => by simp [hz] at hd
+        · intro b hb
+          by_cases hk₁ : K₁ s.val
+          · have hk₂ := hsub s.val hk₁
+            simpa [hk₁, hk₂] using hb
+          · by_cases hk₂ : K₂ s.val
+            · simp only [hk₂, ite_true, List.mem_singleton] at hb
+              simpa [hk₁] using ih b (hb ▸ hw s.val hh hk₂)
+            · simpa [hk₁, hk₂] using ih b (by simpa [hk₂] using hb)
+      · rw [runAt, he, runAt, he]
+        simp only [runNode, hi, dite_false]
+        exact refines_refl _
+termination_by v.val
+decreasing_by all_goals first | exact (h.options _).property | exact e.property | exact s.property
+
 end Framework
 
 /-- Appendix A.4: a resolution gives an admissible run; admissible runs

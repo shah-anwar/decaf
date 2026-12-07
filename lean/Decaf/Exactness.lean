@@ -1157,6 +1157,26 @@ theorem theorem2_exact {n : Nat} {F : Framework n} (hF : WellFormed F)
   · rintro ⟨σ', rfl⟩
     exact theorem2_sound hF K σ' u
 
+/-- Precision monotonicity (anytime refinement): enlarging a conditioning set
+K₁ ⊆ K₂ can only refine the conditioned labelling (every decided label of K₁
+persists under K₂). -/
+theorem conditioning_monotone {n : Nat} {F : Framework n} (hF : WellFormed F)
+    {K₁ K₂ : F.HubSet} (hsub : ∀ v, K₁ v → K₂ v) (u : F.Argument) :
+    refines (F.conditionedLabel K₂ u) (F.conditionedLabel K₁ u) := by
+  intro b hb
+  obtain ⟨σ⟩ := F.resolution_exists
+  have h1 := (lemma_A4_soundness hF K₁).1 σ
+  have h2 := (lemma_A4_soundness hF K₂).1 σ
+  let p₁ c := ∃ w : F.World, F.admissibleWorld K₁ w ∧ inGamma c (F.runLabel K₁ w u)
+  let p₂ c := ∃ w : F.World, F.admissibleWorld K₂ w ∧ inGamma c (F.runLabel K₂ w u)
+  have hp₁ : ∃ c, p₁ c := ⟨F.resLabel σ u, σ.choice, h1.1, h1.2 u⟩
+  have hp₂ : ∃ c, p₂ c := ⟨F.resLabel σ u, σ.choice, h2.1, h2.2 u⟩
+  obtain ⟨w, hw₂, hbu⟩ := (inGamma_consensus (p := p₂) hp₂ b).mp hb
+  have hw₁ : F.admissibleWorld K₁ w := fun v hv hk₁ =>
+    (F.run_refines_subset hF hsub w hw₂ v).1 _ (hw₂ v hv (hsub v hk₁))
+  have href := (F.run_refines_subset hF hsub w hw₂ u.vertex).2 u.index.val b hbu
+  exact (inGamma_consensus (p := p₁) hp₁ b).mpr ⟨w, hw₁, href⟩
+
 namespace Framework
 
 variable {n : Nat} (F : Framework n)
