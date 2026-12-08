@@ -1,111 +1,90 @@
-# DeCAF: Dependency–Choice Argumentation Frameworks
+# DeCAF `v0.7.0`: Dependency–Choice Argumentation Frameworks
 
-Pure-Python reference engine, differential verification suite, comparative solver benchmarks, and pure Lean 4 mechanisation for **DeCAF: Dependency–Choice Argumentation Frameworks**.
+Pure-Python reference engine (Layer 1 Core + Layer 2 Builder), differential verification suite, comparative solver benchmarks, and pure Lean 4 mechanisation for **DeCAF `v0.7.0`** (`Inquiries | Records | Reply Forest`).
+
+> **Historical archive:** `v0.6.0` specs & research notes are preserved verbatim in [`docs/archive/v0.6.0/`](docs/archive/v0.6.0/) and [`research/archive/v0.6.0/`](research/archive/v0.6.0/).
 
 ## Overview
 
-DeCAF extends append-only, scheme-governed, rooted **reply forests** to handle four deliberation patterns while preserving tractable semantics:
+DeCAF `v0.7.0` cleanly separates **Layer 1 (Core Formal Theory)** from **Layer 2 (Application & Agent Builder Ergonomics)**:
 
-1. **Shared dependencies** with coupled reinstatement and local *"not here"* exceptions (`1-Hubs` and 1-to-many reliance emitters).
-2. **Rival observations** with consequences of their own (append-only `Rival` move into a dependency hub, preserving all emitter reliances and dependency gates referencing that hub).
-3. **$k$-way mutually exclusive choices** ($k \ge 3$) with $O(k)$ membership links instead of an $O(k^2)$ clique.
-4. **Sceptical reasoning by cases** (floating conclusions) over surviving alternatives, guarded by a unique, challengeable exhaustiveness argument $\varepsilon_H$.
+- **Layer 1 — Core DeCAF Theory** (`types.py`, `validation.py`, `templates.py`, `evaluate.py`, `oracle.py`, `flatten.py`, `incremental.py`, `explain.py`, and `lean/`):
+  1. **`Records` with immutable-rank Entries, `MISSING` markers, attackable Supersede Bars, and Inquiry mutual-rebut locks (`q <---> pending(q)`):** supports top/middle/bottom append-only in-place backfill, exact 1-sentence `Active` suppression (`rank(x) < rank(s) < rank(y)`) with automatic dormant-and-revive and bar-attack peer merging, and `History(require_complete)` with `MISSING` isolation.
+  2. **Strict gate isolation:** `RecordGate` reads 1 `Record` via a pure 3-valued classifier `φ: Entry → Label`; `CompositeGate` combines `RecordGate`/`CompositeGate` booleans (`ALL | ANY | NONE | AT_LEAST | WSUM`); `ChoiceHub` has **no exhaustiveness argument `E`**; `HubGate` reads 1 `ChoiceHub` via strictly **`beta: option_id → bool`** (no value links, no option metadata).
+  3. **3-Side Border Law:** strict left → right flow (`Inquiries | Records | Reply Forest`); only `->>` reliances cross from `Records` into `Reply Forest`; unreferenced left-side `Records` are valid and 100% deterministic.
+  4. **Unconditional pure-Dung 4-cycle + clique flattening:** Supersede Bars flatten via 4-node even cycles (zero odd cycles, zero `E` caveat).
+  5. **3-Tier SCC-aware `IncrementalEvaluator`:** $O(1)$ ordinary-reply admission + intra-tree SCC walk, topological macro-DAG dirty queue, and selective `K_min` refresh + sink-tree cached-world sweeps.
+- **Layer 2 — Application / Agent Builder Layer** (`moves.py`, `builder.py`):
+  - `(variable, subject)` Record registry (`subject = patient_ID`, `encounter_id` in `EntryMetadata`), left-side pre-population, MRN/session guardrails, `InquiryMetadata` (`target`, `author`, `timestamp`) board views, `RecordPredicate` AST & `BetaLookup`, strict blank-only `annotate_gate`, `RequirementSlot` (`g ->> d -> req(A, slot) -> A`) vs. immutable `template_refs`, and flat `$ref` atomic `apply_batch`.
 
-The companion codebase implements and verifies the paper's core results:
-
-- **Soundness and exactness of forward split-point cutset conditioning** (Theorem 2): bottom-up evaluation is sound for any conditioning set $K$ (enabling an anytime pass-budget fallback), polynomial and exact on the read-once fragment ($K = \varnothing$), and exact in $\mathrm{FPT}(k+c)$ time whenever $K$ satisfies the forward split-point criterion.
-- **Unique least structural conditioning set $K_{\min}$** (Corollary 1): every well-formed DeCAF has a unique least structural conditioning set $K_{\min} \subseteq K_{\mathrm{fork}}$, computable in $O(|\mathcal{H}|\cdot N)$ time via `compute_min_conditioning_set` and used by default in `evaluate_conditioned`.
-- **Clique–preferred equivalence and exact sceptical selection** (Theorem 3, Corollary 2): for every well-formed DeCAF with unattacked exhaustiveness arguments and Boolean dependency gates ($\Delta_g \subseteq \mathcal{H}_{\mathrm{dep}}$), full three-valued sceptical acceptance over joint choice resolutions (with hub options read by selection) coincides pointwise with sceptical preferred acceptance of its pure-Dung clique encoding; applying the $\mathrm{Ex}(H)$-guarded display rule to $\mathcal{L}_{K_{\min}}$ recovers exact sceptical selection on every hub option, extending exact polynomial / $\mathrm{FPT}(k+c)$ decision to every original argument $u \in A$.
-- **Well-founded deterministic explanations** (Proposition 4): grounded justification ranks inside each expanded extended reply tree eliminate circular explanations across mutual rebuts, distinguish exact conditioned runs from sound approximate partial-conditioning runs, and report all six causes of `UNDEC` labels.
-- **3-Tier SCC-aware incremental evaluation** (Proposition 5): `IncrementalEvaluator` lifts reply forests' SCC-condensation single-path grounded propagation into a three-tier online engine (Tier 1 intra-tree SCC walk with $O(1)$ ordinary-reply admission; Tier 2 topological dirty-queue propagation over $\operatorname{Mac}(\mathcal{F})$; Tier 3 selective $K_{\min}$ refresh and sink-tree local cached-world sweeps), benchmarked against persistent activation-literal incremental CDCL SAT (`Cadical195`).
-
-## Repository layout
+## Repository Layout
 
 | Path | Contents |
 |---|---|
-| [`src/decaf/`](src/decaf/) | Pure-Python reference engine (Python $\ge 3.11$, standard library only at runtime, strict `mypy` and `ruff`), including stateless `evaluate_conditioned` and stateful 3-tier `IncrementalEvaluator`. |
-| [`tests/`](tests/) | Paper examples (Figs. 1–4), directional reply-forest / move / explanation / exact-selection / Proposition 3(2) path-decomposition / `IncrementalEvaluator` differential regression tests, differential fuzzing against brute-force oracles, and executable clique-encoding probes. |
-| [`benchmarks/`](benchmarks/run_benchmarks.py) | Reproducible corpus-profile, structured scaling, 8 stylised clinical guideline scenarios ([`clinical_scenarios.py`](benchmarks/clinical_scenarios.py)), static comparative runtime benchmarks, and online `IncrementalEvaluator` vs. persistent activation-literal `IncrementalDeCAFSAT` (`Cadical195`) benchmarks. |
-| [`lean/`](lean/README.md) | Pure Lean 4 (`v4.36.0`, standard library only, zero Mathlib; 6,710 lines across 13 modules) mechanisation of Theorem 2, precision monotonicity (`conditioning_monotone`), $K_{\min}$, Corollary A.1 (`admissibleWorld_realizable`), Theorem 3, Corollary 2 (`display_exact_selection`), and non-vacuity witnesses (`fig3`, `serialFork`, `rivalDepGate`). |
+| [`docs/`](docs/README.md) | `v0.7.0` engineering & Lean specifications (`ENGINE_SPEC.md`, `LEAN_SPEC.md`, `REMARK_2_PROBE.md`) + `archive/v0.6.0/`. |
+| [`research/`](research/README.md) | `v0.7.0` formal spec, worked examples, novelty audit, Zotero literature ledger/roster + `archive/v0.6.0/`. |
+| [`src/decaf/`](src/decaf/) | Pure-Python reference engine (`>=3.11`, zero runtime deps, strict `mypy` & `ruff`) + Layer 2 `builder.py`. |
+| [`tests/`](tests/) | 37 tests (33 fast + 4 heavy slow sweeps covering 3,800 seeded random frameworks with 0 discrepancies). |
+| [`benchmarks/`](benchmarks/run_benchmarks.py) | 9 clinical & SRE scenario histories ([`clinical_scenarios.py`](benchmarks/clinical_scenarios.py)), growing forests ($N = 100\text{--}1{,}000$), and coupled diamonds ($c = 1\text{--}6$) vs. CaDiCaL195 SAT (0 discrepancies). |
+| [`lean/`](lean/README.md) | Pure Lean 4 (`v4.36.0`, zero Mathlib; **7,161 lines across 16 modules**, **22 checked headline theorems**, zero `sorry`, `leanchecker` exit 0). |
 
-## Python reference engine
-
-Install in editable mode with development tools from the repository root:
-
-```bash
-python -m pip install -e ".[dev]"
-```
-
-Quick example:
+## Quick Example
 
 ```python
 from decaf import (
+    ComparisonPredicate,
     DeCAF,
-    add_dependency,
+    RecordGate,
+    RecordScope,
+    RecordTemplate,
+    add_entry,
+    add_record,
+    add_record_gate,
     add_reply,
-    annotate_gate,
-    compute_min_conditioning_set,
+    add_supersede,
     evaluate,
-    evaluate_conditioned,
-    explain,
-    render_text,
 )
 
-framework = add_dependency(DeCAF(), "lab", "result", "fact_claim")
-framework = add_reply(framework, "order", reliances=("lab",))
-framework = add_reply(framework, "wrong patient", "result")
-result = evaluate(framework)
-assert result.labels["order"] == "OUT"
-print(render_text(explain(framework, result, "order")))
+fw = add_record(DeCAF(), "rec_k", variable="serum_potassium", subject="pt_1")
+fw = add_entry(fw, "rec_k", "e_1", value=3.8, rank=50)
+fw = add_supersede(fw, "rec_k", "s_1", "e_2", value=3.1, bar_rank=75, entry_rank=100)
+fw = add_supersede(fw, "rec_k", "s_2", "e_3", value=6.4, bar_rank=125, entry_rank=150)
+fw = add_record_gate(
+    fw,
+    RecordGate("rg_k_low", "rec_k", RecordScope.ACTIVE, RecordTemplate.ALL, ComparisonPredicate("value", "<", 3.5)),
+)
+assert evaluate(fw).labels["rg_k_low"] == "OUT"
+
+# Attack hemolyzed 6.4 -> s_2 goes dormant -> 3.1 wakes up automatically!
+fw = add_reply(fw, "atk_hemolyzed", "e_3")
+assert evaluate(fw).labels["rg_k_low"] == "IN"
 ```
 
-Key evaluation and history APIs:
+## Running Verification & Benchmarks
 
-- `evaluate(framework)` runs the single-pass per-hub evaluator (exact on read-once frameworks; sound in general).
-- `evaluate_conditioned(framework, conditioning_set=..., max_worlds=..., trace=...)` runs forward split-point cutset conditioning, **defaulting to $K_{\min}$** (`compute_min_conditioning_set`; `compute_fork_set` is also exported). `budget_undec` flags undecided arguments in omitted cones that may become decided under additional conditioning.
-- `IncrementalEvaluator(framework=..., max_worlds=...)` maintains exact conditioned labels online across append-only moves (`add_reply`, `add_dependency`, `add_rival`, `add_option`, `add_gate`, `annotate_gate`, `apply_move`), returning an `IncrementalUpdate` with changed labels and per-tier telemetry (`clusters_visited`, `macro_vertices_visited`, `k_min_recomputed`, `components_reswept`, `worlds_evaluated`).
-- `result.labels` holds internal labels; `result.display_labels` holds hub-committed labels guarded by $\mathrm{Ex}(H)$ (sound in general, and exact for sceptical selection under any conditioning set such as $K_{\min}$). For weighted threshold gates, float inputs use their decimal spelling in the sum.
-- Dependency gates (`DEP_ALL`, `DEP_ANY`, `DEP_NONE`, `AT_LEAST`, `WSUM`) reference stable dependency-hub IDs ($\Delta_g \subseteq \mathcal{H}_{\mathrm{dep}}$), so 1-Hubs grow into rival hubs without rewiring.
-- `MoveEvent`, `apply_move`, `annotate_gate`, `to_dict`, `MoveEvent.from_dict`, and `replay(events, prefix=n)` support append-only serialisation and prefix replay.
-
-### Running Python verification & benchmarks
-
-```bash
-pytest -s
-pytest -m slow -s
+```powershell
+# Python verification
 mypy src
 ruff check src tests benchmarks
-```
+pytest -p no:cacheprovider -q
+pytest -p no:cacheprovider -m slow -q
 
-For the comparative SAT and scaling benchmarks (install optional `python-sat`):
+# Benchmarks (optional: pip install -e ".[dev,bench]")
+python benchmarks/run_benchmarks.py --seed 2026 --reps 5 --output benchmarks/results.json
 
-```bash
-python -m pip install -e ".[dev,bench]"
-python benchmarks/run_benchmarks.py --seed 2026 --reps 5
-```
-
-## Lean 4 mechanisation
-
-The `lean/` directory contains a self-contained Lean 4 (`v4.36.0`, standard library only) formalisation with zero `sorry`, `admit`, `native_decide`, or custom axioms. Build and kernel-check from `lean/`:
-
-```bash
+# Lean 4 kernel verification
 cd lean
 lake build
 lake env lean Decaf/MainTheorems.lean
 lake env leanchecker Decaf.MainTheorems
 ```
 
-Checked main theorems (all 13 depending only on standard axioms `[propext, Classical.choice, Quot.sound]`):
+## Checked Lean 4 Headline Theorems (22 total, `[propext, Classical.choice, Quot.sound]`)
 
-- `Decaf.theorem2_sound`, `Decaf.theorem2_exact`, `Decaf.read_once_exact`
-- `Decaf.conditioning_monotone` (precision monotonicity / anytime refinement under $K_1 \subseteq K_2$)
-- `Decaf.forkSet_is_conditioning_set`, `Decaf.fork_set_exact`
-- `Decaf.minConditioningSet_is_conditioning_set`, `Decaf.minConditioningSet_subset`, `Decaf.minConditioningSet_exact`
-- `Decaf.admissibleWorld_realizable` (Corollary A.1: full-conditioning world feasibility)
-- `Decaf.theorem3_clique_preferred_equivalence` (plus `theorem3_three_valued`, `theorem3_option`, `theorem3_nonoption`)
-- `Decaf.display_exact_selection`, `Decaf.theorem3_conditioned_all_arguments`, `Decaf.theorem3_minConditioningSet_all_arguments`
-
-See [`lean/README.md`](lean/README.md) for the full paper-to-Lean map, module inventory, and exact theorem signatures.
+- **Theorem 2 & Cutsets:** `theorem2_sound`, `theorem2_exact`, `read_once_exact`, `conditioning_monotone`, `forkSet_is_conditioning_set`, `fork_set_exact`, `minConditioningSet_is_conditioning_set`, `minConditioningSet_subset`, `admissibleWorld_realizable`
+- **`v0.7.0` Records, Supersede Bars & `MISSING`:** `RecordSpec.lemma_A3_supersede_active`, `RecordSpec.activeGateLabel_exact`, `RecordSpec.supersede_dormant_revive`, `RecordSpec.supersede_bar_attack_merges`, `RecordSpec.lemma_A3_history`, `RecordSpec.missing_ignored_when_tolerant`
+- **Unconditional Theorem 3 (4-Cycle Supersede Bars + Cliques):** `SupersedeDung.supersede_dung_preferred_iff_active_choice`, `SupersedeDung.theorem3_supersede_sceptical_preferred`, `theorem3_clique_preferred_equivalence`, `display_exact_selection`, `theorem3_conditioned_all_arguments`, `theorem3_minConditioningSet_all_arguments`
+- **`v0.7.0` Inquiry Refinement:** `inquiry_resolution_refines`
 
 ## License
 

@@ -1,6 +1,11 @@
 import Decaf.CliqueEquivalence
 import Decaf.Examples
+import Decaf.InquiryRefinement
+import Decaf.Records
+import Decaf.SupersedeDung
+import Decaf.V070Examples
 
+-- Core Conditioning, Exactness & Clique Equivalence Theorems (preserved)
 #print axioms Decaf.theorem2_sound
 #print axioms Decaf.theorem2_exact
 #print axioms Decaf.read_once_exact
@@ -15,3 +20,13 @@ import Decaf.Examples
 #print axioms Decaf.admissibleWorld_realizable
 #print axioms Decaf.conditioning_monotone
 
+-- DeCAF v0.7.0 New Layer 1 Headline Theorems
+#print axioms Decaf.RecordSpec.lemma_A3_supersede_active
+#print axioms Decaf.RecordSpec.activeGateLabel_exact
+#print axioms Decaf.RecordSpec.supersede_dormant_revive
+#print axioms Decaf.RecordSpec.supersede_bar_attack_merges
+#print axioms Decaf.RecordSpec.lemma_A3_history
+#print axioms Decaf.RecordSpec.missing_ignored_when_tolerant
+#print axioms Decaf.SupersedeDung.supersede_dung_preferred_iff_active_choice
+#print axioms Decaf.SupersedeDung.theorem3_supersede_sceptical_preferred
+#print axioms Decaf.inquiry_resolution_refines

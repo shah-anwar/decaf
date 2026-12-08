@@ -1,450 +1,887 @@
-"""Definition 5 transactions and a JSON-compatible event log."""
+"""Append-only DeCAF v0.7.0 graph moves, MoveEvent log, and deterministic prefix replay."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
-from itertools import islice
-from typing import Literal, cast
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from fractions import Fraction
+from types import MappingProxyType
 
 from .errors import MoveError, WellFormednessError
-from .types import AttackEdge, DeCAF, DependencyTemplate, Gate, Hub, HubTemplate, Reliance
+from .types import (
+    ArgId,
+    AttackEdge,
+    ChoiceHub,
+    CompositeGate,
+    CompositeTemplate,
+    DeCAF,
+    EntryKind,
+    HubGate,
+    HubId,
+    HubTemplate,
+    Label,
+    Record,
+    RecordEntry,
+    RecordGate,
+    RecordId,
+    RecordScope,
+    RecordTemplate,
+    Reliance,
+    SupersedeBar,
+)
 from .validation import validate
 
 __all__ = [
     "MoveEvent",
-    "add_dependency",
-    "add_gate",
-    "add_option",
+    "add_choice_option",
+    "add_composite",
+    "add_entry",
+    "add_hub_gate",
+    "add_missing_gap",
+    "add_record",
+    "add_record_gate",
     "add_reply",
-    "add_rival",
+    "add_supersede",
     "annotate_gate",
     "apply_move",
+    "confirm_inquiry",
+    "open_inquiry",
+    "refute_inquiry",
     "replay",
 ]
 
-MoveKind = Literal["reply", "dependency", "rival", "option", "gate", "annotate"]
-EdgeKind = Literal["attack", "reliance"]
 
-
-def _admit(framework: DeCAF) -> DeCAF:
+def _admit(candidate: DeCAF) -> DeCAF:
     try:
-        validate(framework)
-    except WellFormednessError as error:
-        raise MoveError(str(error)) from error
-    return framework
+        validate(candidate)
+    except WellFormednessError as exc:
+        raise MoveError(str(exc)) from exc
+    return candidate
 
 
-def _fresh(framework: DeCAF, arg_id: str) -> None:
-    if not arg_id or arg_id in framework.arguments:
-        raise MoveError(f"argument id must be fresh and nonempty: {arg_id!r}")
-
-
-def _existing(framework: DeCAF, target_id: str) -> None:
-    if target_id not in framework.arguments:
-        raise MoveError(f"target must be an earlier argument: {target_id!r}")
-
-
-def _create_hub(framework: DeCAF, hub: Hub) -> DeCAF:
-    (arg_id,) = hub.options
-    _fresh(framework, arg_id)
-    if not hub.id or any(old.id == hub.id for old in framework.hubs):
-        raise MoveError(f"hub id must be fresh and nonempty: {hub.id!r}")
-    return replace(
-        framework,
-        arguments=framework.arguments | {arg_id},
-        hubs=(*framework.hubs, hub),
-        argument_types={**framework.argument_types, arg_id: hub.hub_type},
+def _ensure_fresh(framework: DeCAF, *ids: str) -> None:
+    taken = (
+        framework.arguments
+        | {r.id for r in framework.records}
+        | {h.id for h in framework.choice_hubs}
     )
+    seen: set[str] = set()
+    for item in ids:
+        if item in taken or item in seen:
+            raise MoveError(f"identifier {item!r} already exists in framework")
+        seen.add(item)
 
 
-def add_reply(
+def _to_rank(rank: int | float | Fraction) -> Fraction:
+    if isinstance(rank, Fraction):
+        return rank
+    if type(rank) is int:
+        return Fraction(rank)
+    if type(rank) is float:
+        return Fraction(str(rank))
+    raise MoveError(f"invalid rank {rank!r}")
+
+
+def _next_rank(record: Record) -> Fraction:
+    ranks = [e.rank for e in record.entries] + [b.rank for b in record.supersedes]
+    return (max(ranks) + Fraction(100)) if ranks else Fraction(100)
+
+
+def _replace_record(framework: DeCAF, updated: Record) -> tuple[Record, ...]:
+    return tuple(updated if rec.id == updated.id else rec for rec in framework.records)
+
+
+def add_record(
     framework: DeCAF,
-    arg_id: str,
-    target_id: str | None = None,
+    record_id: RecordId,
     *,
-    mutual: bool = False,
-    reliances: Iterable[str] = (),
-    new_1hubs: Iterable[Hub] = (),
-    arg_type: str | None = None,
+    variable: str | None = None,
+    subject: str | None = None,
 ) -> DeCAF:
-    """Append a fresh root or reply, optionally declaring 1-Hubs in the same step."""
-    _fresh(framework, arg_id)
-    attacks = framework.attacks
-    if target_id is not None:
-        _existing(framework, target_id)
-        attacks += (AttackEdge(arg_id, target_id, mutual),)
-        if mutual:
-            attacks += (AttackEdge(target_id, arg_id, True),)
-    elif mutual:
-        raise MoveError("a mutual reply needs an earlier target")
-    types = dict(framework.argument_types)
-    if arg_type is not None:
-        types[arg_id] = arg_type
-    candidate = replace(
-        framework,
-        arguments=framework.arguments | {arg_id},
-        attacks=attacks,
-        argument_types=types,
-    )
-    for hub in new_1hubs:
-        if not hub.is_one_hub:
-            raise MoveError("an atomic dependency must be a 1-Hub")
-        candidate = _create_hub(candidate, hub)
-    links = tuple(Reliance(source, arg_id) for source in reliances)
-    return _admit(replace(candidate, reliances=candidate.reliances + links))
-
-
-def add_dependency(framework: DeCAF, hub_id: str, arg_id: str, hub_type: str) -> DeCAF:
-    return _admit(_create_hub(framework, Hub(hub_id, (arg_id,), hub_type, beta={arg_id: True})))
-
-
-def _append_member(
-    framework: DeCAF,
-    hub: Hub,
-    arg_id: str,
-    hub_type: str | None,
-    exhaustiveness_id: str | None,
-    beta_value: bool | None,
-) -> DeCAF:
-    _fresh(framework, arg_id)
-    if hub_type is not None and hub_type != hub.hub_type:
-        raise MoveError(f"argument type must match hub {hub.id!r}")
-    arguments = framework.arguments | {arg_id}
-    epsilon = hub.exhaustiveness
-    if len(hub.options) == 1:
-        epsilon = f"ε:{hub.id}" if exhaustiveness_id is None else exhaustiveness_id
-        _fresh(framework, epsilon)
-        if epsilon == arg_id:
-            raise MoveError("option and exhaustiveness ids must be distinct")
-        arguments |= {epsilon}
-    elif exhaustiveness_id is not None:
-        raise MoveError("exhaustiveness is created when the second option arrives")
-    beta = hub.beta
-    if beta is not None:
-        if type(beta_value) is not bool:
-            raise MoveError("a rival must declare a Boolean value")
-        beta = {**beta, arg_id: beta_value}
-    updated = replace(hub, options=(*hub.options, arg_id), exhaustiveness=epsilon, beta=beta)
+    """Create a new empty Record on the Records side (valid even while unreferenced)."""
+    _ensure_fresh(framework, record_id)
+    new_rec = Record(record_id, (), (), variable=variable, subject=subject)
     return _admit(
-        replace(
-            framework,
-            arguments=arguments,
-            hubs=tuple(updated if old.id == hub.id else old for old in framework.hubs),
-            argument_types={**framework.argument_types, arg_id: hub.hub_type},
+        DeCAF(
+            arguments=framework.arguments,
+            attacks=framework.attacks,
+            records=(*framework.records, new_rec),
+            record_gates=framework.record_gates,
+            composites=framework.composites,
+            choice_hubs=framework.choice_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=framework.reliances,
+            argument_types=framework.argument_types,
+            template_refs=framework.template_refs,
         )
     )
 
 
-def add_rival(
+def add_entry(
     framework: DeCAF,
-    hub_id: str,
-    arg_id: str,
-    beta_value: bool,
+    record_id: RecordId,
+    entry_id: ArgId,
     *,
-    hub_type: str | None = None,
-    exhaustiveness_id: str | None = None,
+    value: object = None,
+    rank: int | float | Fraction | None = None,
+    metadata: object = None,
+    reliances: Iterable[ArgId] = (),
 ) -> DeCAF:
-    hub = next((hub for hub in framework.hubs if hub.id == hub_id), None)
-    if hub is None or not hub.is_dependency:
-        raise MoveError(f"rival requires an existing dependency hub: {hub_id!r}")
-    return _append_member(framework, hub, arg_id, hub_type, exhaustiveness_id, beta_value)
-
-
-def add_option(
-    framework: DeCAF,
-    hub_id: str,
-    arg_id: str,
-    *,
-    hub_type: str | None = None,
-    exhaustiveness_id: str | None = None,
-) -> DeCAF:
-    hub = next((hub for hub in framework.hubs if hub.id == hub_id), None)
-    if hub is None:
-        if not hub_type or exhaustiveness_id is not None:
-            raise MoveError("a first option needs a hub type and cannot create exhaustiveness")
-        return _admit(_create_hub(framework, Hub(hub_id, (arg_id,), hub_type)))
-    if hub.is_dependency:
-        raise MoveError("append a dependency option with the rival move")
-    return _append_member(framework, hub, arg_id, hub_type, exhaustiveness_id, None)
-
-
-def add_gate(
-    framework: DeCAF, gate_id: str, target_id: str, edge_kind: EdgeKind, spec: Gate
-) -> DeCAF:
-    _fresh(framework, gate_id)
-    _existing(framework, target_id)
-    if gate_id != spec.id:
-        raise MoveError("gate spec id must match the new argument id")
-    attacks, reliances = framework.attacks, framework.reliances
-    if edge_kind == "attack":
-        attacks += (AttackEdge(gate_id, target_id),)
-    elif edge_kind == "reliance":
-        reliances += (Reliance(gate_id, target_id),)
+    """Append a typed Entry to an existing Record at the given immutable rank."""
+    rec = next((r for r in framework.records if r.id == record_id), None)
+    if rec is None:
+        raise MoveError(f"unknown record {record_id!r}")
+    _ensure_fresh(framework, entry_id)
+    if rank is None:
+        # Default to same rank as latest non-empty entry section, or 100 if empty.
+        entry_ranks = [e.rank for e in rec.entries]
+        chosen_rank = max(entry_ranks) if entry_ranks else Fraction(100)
     else:
-        raise MoveError(f"unknown gate edge kind: {edge_kind!r}")
+        chosen_rank = _to_rank(rank)
+    new_entry = RecordEntry(
+        arg_id=entry_id,
+        kind=EntryKind.ENTRY,
+        rank=chosen_rank,
+        value=value,
+        metadata=metadata,
+    )
+    updated = Record(
+        rec.id,
+        (*rec.entries, new_entry),
+        rec.supersedes,
+        variable=rec.variable,
+        subject=rec.subject,
+    )
+    new_rels = tuple(Reliance(src, entry_id) for src in reliances)
     return _admit(
-        replace(
-            framework,
-            arguments=framework.arguments | {gate_id},
-            gates=(*framework.gates, spec),
+        DeCAF(
+            arguments=framework.arguments | {entry_id},
+            attacks=framework.attacks,
+            records=_replace_record(framework, updated),
+            record_gates=framework.record_gates,
+            composites=framework.composites,
+            choice_hubs=framework.choice_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=(*framework.reliances, *new_rels),
+            argument_types=framework.argument_types,
+            template_refs=framework.template_refs,
+        )
+    )
+
+
+def add_missing_gap(
+    framework: DeCAF,
+    record_id: RecordId,
+    gap_id: ArgId,
+    *,
+    rank: int | float | Fraction | None = None,
+    metadata: object = None,
+) -> DeCAF:
+    """Append a wildcard MISSING gap marker to an existing Record."""
+    rec = next((r for r in framework.records if r.id == record_id), None)
+    if rec is None:
+        raise MoveError(f"unknown record {record_id!r}")
+    _ensure_fresh(framework, gap_id)
+    chosen_rank = _next_rank(rec) if rank is None else _to_rank(rank)
+    gap = RecordEntry(
+        arg_id=gap_id,
+        kind=EntryKind.MISSING,
+        rank=chosen_rank,
+        metadata=metadata,
+    )
+    updated = Record(
+        rec.id,
+        (*rec.entries, gap),
+        rec.supersedes,
+        variable=rec.variable,
+        subject=rec.subject,
+    )
+    return _admit(
+        DeCAF(
+            arguments=framework.arguments | {gap_id},
+            attacks=framework.attacks,
+            records=_replace_record(framework, updated),
+            record_gates=framework.record_gates,
+            composites=framework.composites,
+            choice_hubs=framework.choice_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=framework.reliances,
+            argument_types=framework.argument_types,
+            template_refs=framework.template_refs,
+        )
+    )
+
+
+def add_supersede(
+    framework: DeCAF,
+    record_id: RecordId,
+    bar_id: ArgId,
+    entry_id: ArgId,
+    *,
+    value: object = None,
+    bar_rank: int | float | Fraction | None = None,
+    entry_rank: int | float | Fraction | None = None,
+    scheme: str = "supersede",
+    metadata: object = None,
+) -> DeCAF:
+    """Append an attackable SupersedeBar and Entry at immutable ranks.
+
+    Supports both normal newer supersession (existing < bar_rank < entry_rank)
+    and append-only in-place historical backfill (entry_rank < bar_rank < existing).
+    """
+    rec = next((r for r in framework.records if r.id == record_id), None)
+    if rec is None:
+        raise MoveError(f"unknown record {record_id!r}")
+    _ensure_fresh(framework, bar_id, entry_id)
+    if bar_rank is None and entry_rank is None:
+        base = _next_rank(rec)
+        chosen_bar_rank = base - Fraction(50)
+        chosen_entry_rank = base
+    elif bar_rank is not None and entry_rank is not None:
+        chosen_bar_rank = _to_rank(bar_rank)
+        chosen_entry_rank = _to_rank(entry_rank)
+    else:
+        raise MoveError("provide both bar_rank and entry_rank, or omit both")
+
+    new_bar = SupersedeBar(arg_id=bar_id, rank=chosen_bar_rank, scheme=scheme)
+    new_entry = RecordEntry(
+        arg_id=entry_id,
+        kind=EntryKind.ENTRY,
+        rank=chosen_entry_rank,
+        value=value,
+        metadata=metadata,
+    )
+    updated = Record(
+        rec.id,
+        (*rec.entries, new_entry),
+        (*rec.supersedes, new_bar),
+        variable=rec.variable,
+        subject=rec.subject,
+    )
+    return _admit(
+        DeCAF(
+            arguments=framework.arguments | {bar_id, entry_id},
+            attacks=framework.attacks,
+            records=_replace_record(framework, updated),
+            record_gates=framework.record_gates,
+            composites=framework.composites,
+            choice_hubs=framework.choice_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=framework.reliances,
+            argument_types=framework.argument_types,
+            template_refs=framework.template_refs,
+        )
+    )
+
+
+def open_inquiry(
+    framework: DeCAF,
+    record_id: RecordId,
+    inquiry_id: ArgId,
+    *,
+    pending_lock_id: ArgId | None = None,
+    value: object = None,
+    rank: int | float | Fraction | None = None,
+    metadata: object = None,
+    supersede_bar_id: ArgId | None = None,
+    bar_rank: int | float | Fraction | None = None,
+    bar_scheme: str = "supersede",
+) -> DeCAF:
+    """Open an Inquiry (`q <---> pending(q)`) on a Record (optionally as a Superseding Inquiry)."""
+    rec = next((r for r in framework.records if r.id == record_id), None)
+    if rec is None:
+        raise MoveError(f"unknown record {record_id!r}")
+    lock_id = pending_lock_id or f"pending({inquiry_id})"
+    fresh_ids = [inquiry_id, lock_id]
+    if supersede_bar_id is not None:
+        fresh_ids.append(supersede_bar_id)
+    _ensure_fresh(framework, *fresh_ids)
+
+    new_bars = list(rec.supersedes)
+    extra_attacks: list[AttackEdge] = [
+        AttackEdge(inquiry_id, lock_id, mutual=True),
+        AttackEdge(lock_id, inquiry_id, mutual=True),
+    ]
+    if supersede_bar_id is not None:
+        if bar_rank is None and rank is None:
+            base = _next_rank(rec)
+            chosen_bar_rank = base - Fraction(50)
+            chosen_rank = base
+        elif bar_rank is not None and rank is not None:
+            chosen_bar_rank = _to_rank(bar_rank)
+            chosen_rank = _to_rank(rank)
+        else:
+            raise MoveError("Superseding Inquiry requires both bar_rank and rank, or neither")
+        new_bars.append(SupersedeBar(supersede_bar_id, chosen_bar_rank, scheme=bar_scheme))
+        # By dormant-and-revive, while inquiry_id is UNDEC the bar pauses older entries
+        # to UNDEC; if inquiry_id is refuted (OUT) the bar goes dormant automatically;
+        # if inquiry_id is confirmed (IN) the bar supersedes older entries!
+    else:
+        if rank is None:
+            entry_ranks = [e.rank for e in rec.entries]
+            chosen_rank = max(entry_ranks) if entry_ranks else Fraction(100)
+        else:
+            chosen_rank = _to_rank(rank)
+
+    entry = RecordEntry(
+        arg_id=inquiry_id,
+        kind=EntryKind.INQUIRY,
+        rank=chosen_rank,
+        pending_lock=lock_id,
+        value=value,
+        metadata=metadata,
+    )
+    updated = Record(
+        rec.id,
+        (*rec.entries, entry),
+        tuple(new_bars),
+        variable=rec.variable,
+        subject=rec.subject,
+    )
+    return _admit(
+        DeCAF(
+            arguments=framework.arguments | set(fresh_ids),
+            attacks=(*framework.attacks, *extra_attacks),
+            records=_replace_record(framework, updated),
+            record_gates=framework.record_gates,
+            composites=framework.composites,
+            choice_hubs=framework.choice_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=framework.reliances,
+            argument_types=framework.argument_types,
+            template_refs=framework.template_refs,
+        )
+    )
+
+
+def confirm_inquiry(
+    framework: DeCAF,
+    record_id: RecordId,
+    inquiry_id: ArgId,
+    confirm_id: ArgId,
+    *,
+    value: object = None,
+    metadata: object = None,
+) -> DeCAF:
+    """Confirm an open Inquiry by attacking its pending_lock (promoting q -> IN).
+
+    If `value` or `metadata` is supplied (filling a blank Inquiry payload), records the
+    confirmed payload on the promoted Entry without modifying any graph edges.
+    """
+    rec = next((r for r in framework.records if r.id == record_id), None)
+    if rec is None:
+        raise MoveError(f"unknown record {record_id!r}")
+    entry = next((e for e in rec.entries if e.arg_id == inquiry_id), None)
+    if entry is None or entry.kind is not EntryKind.INQUIRY or entry.pending_lock is None:
+        raise MoveError(f"{inquiry_id!r} is not an inquiry on record {record_id!r}")
+    _ensure_fresh(framework, confirm_id)
+    updated_entries = tuple(
+        RecordEntry(
+            arg_id=e.arg_id,
+            kind=e.kind,
+            rank=e.rank,
+            pending_lock=e.pending_lock,
+            value=e.value if value is None else value,
+            metadata=e.metadata if metadata is None else metadata,
+        )
+        if e.arg_id == inquiry_id
+        else e
+        for e in rec.entries
+    )
+    updated_rec = Record(
+        rec.id,
+        updated_entries,
+        rec.supersedes,
+        variable=rec.variable,
+        subject=rec.subject,
+    )
+    return _admit(
+        DeCAF(
+            arguments=framework.arguments | {confirm_id},
+            attacks=(*framework.attacks, AttackEdge(confirm_id, entry.pending_lock)),
+            records=_replace_record(framework, updated_rec),
+            record_gates=framework.record_gates,
+            composites=framework.composites,
+            choice_hubs=framework.choice_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=framework.reliances,
+            argument_types=framework.argument_types,
+            template_refs=framework.template_refs,
+        )
+    )
+
+
+def refute_inquiry(
+    framework: DeCAF,
+    record_id: RecordId,
+    inquiry_id: ArgId,
+    refute_id: ArgId,
+) -> DeCAF:
+    """Refute/decline an open Inquiry by attacking q (turning q -> OUT; reopenable)."""
+    rec = next((r for r in framework.records if r.id == record_id), None)
+    if rec is None:
+        raise MoveError(f"unknown record {record_id!r}")
+    entry = next((e for e in rec.entries if e.arg_id == inquiry_id), None)
+    if entry is None or entry.kind is not EntryKind.INQUIRY:
+        raise MoveError(f"{inquiry_id!r} is not an inquiry on record {record_id!r}")
+    _ensure_fresh(framework, refute_id)
+    return _admit(
+        DeCAF(
+            arguments=framework.arguments | {refute_id},
+            attacks=(*framework.attacks, AttackEdge(refute_id, inquiry_id)),
+            records=framework.records,
+            record_gates=framework.record_gates,
+            composites=framework.composites,
+            choice_hubs=framework.choice_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=framework.reliances,
+            argument_types=framework.argument_types,
+            template_refs=framework.template_refs,
+        )
+    )
+
+
+def add_record_gate(
+    framework: DeCAF,
+    gate: RecordGate,
+    *,
+    reliances: Iterable[ArgId] = (),
+) -> DeCAF:
+    """Add a purpose-typed RecordGate on the Records side."""
+    _ensure_fresh(framework, gate.id)
+    new_rels = tuple(Reliance(src, gate.id) for src in reliances)
+    return _admit(
+        DeCAF(
+            arguments=framework.arguments | {gate.id},
+            attacks=framework.attacks,
+            records=framework.records,
+            record_gates=(*framework.record_gates, gate),
+            composites=framework.composites,
+            choice_hubs=framework.choice_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=(*framework.reliances, *new_rels),
+            argument_types=framework.argument_types,
+            template_refs=framework.template_refs,
+        )
+    )
+
+
+def add_composite(
+    framework: DeCAF,
+    gate: CompositeGate,
+    *,
+    reliances: Iterable[ArgId] = (),
+) -> DeCAF:
+    """Add a CompositeGate on the Records side combining RecordGates/Composites."""
+    _ensure_fresh(framework, gate.id)
+    new_rels = tuple(Reliance(src, gate.id) for src in reliances)
+    return _admit(
+        DeCAF(
+            arguments=framework.arguments | {gate.id},
+            attacks=framework.attacks,
+            records=framework.records,
+            record_gates=framework.record_gates,
+            composites=(*framework.composites, gate),
+            choice_hubs=framework.choice_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=(*framework.reliances, *new_rels),
+            argument_types=framework.argument_types,
+            template_refs=framework.template_refs,
+        )
+    )
+
+
+def add_choice_option(
+    framework: DeCAF,
+    hub_id: HubId,
+    option_id: ArgId,
+    *,
+    hub_type: str = "action_choice",
+    reliances: Iterable[ArgId] = (),
+    template_refs: Mapping[str, ArgId] | None = None,
+) -> DeCAF:
+    """Create a ChoiceHub (if new) or append an option to an existing ChoiceHub (no E!)."""
+    _ensure_fresh(framework, option_id)
+    existing = next((h for h in framework.choice_hubs if h.id == hub_id), None)
+    if existing is None:
+        _ensure_fresh(framework, hub_id)
+        updated_hubs = (*framework.choice_hubs, ChoiceHub(hub_id, (option_id,), hub_type))
+    else:
+        if hub_type and hub_type != existing.hub_type:
+            raise MoveError(
+                f"choice hub {hub_id!r} has type {existing.hub_type!r}, not {hub_type!r}"
+            )
+        new_hub = ChoiceHub(existing.id, (*existing.options, option_id), existing.hub_type)
+        updated_hubs = tuple(new_hub if h.id == hub_id else h for h in framework.choice_hubs)
+    new_rels = tuple(Reliance(src, option_id) for src in reliances)
+    types = dict(framework.argument_types)
+    types[option_id] = existing.hub_type if existing is not None else hub_type
+    trefs = {k: dict(v) for k, v in framework.template_refs.items()}
+    if template_refs:
+        trefs[option_id] = dict(template_refs)
+    return _admit(
+        DeCAF(
+            arguments=framework.arguments | {option_id},
+            attacks=framework.attacks,
+            records=framework.records,
+            record_gates=framework.record_gates,
+            composites=framework.composites,
+            choice_hubs=updated_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=(*framework.reliances, *new_rels),
+            argument_types=types,
+            template_refs=trefs,
+        )
+    )
+
+
+def add_hub_gate(
+    framework: DeCAF,
+    gate: HubGate,
+    target_id: ArgId,
+    *,
+    edge_kind: str = "attack",
+) -> DeCAF:
+    """Add a 1-to-1 HubGate in the Reply Forest (strictly beta: option_id -> bool)."""
+    _ensure_fresh(framework, gate.id)
+    if edge_kind not in ("attack", "reliance"):
+        raise MoveError(f"edge_kind must be 'attack' or 'reliance', got {edge_kind!r}")
+    attacks = (
+        (*framework.attacks, AttackEdge(gate.id, target_id))
+        if edge_kind == "attack"
+        else framework.attacks
+    )
+    reliances = (
+        (*framework.reliances, Reliance(gate.id, target_id))
+        if edge_kind == "reliance"
+        else framework.reliances
+    )
+    return _admit(
+        DeCAF(
+            arguments=framework.arguments | {gate.id},
             attacks=attacks,
+            records=framework.records,
+            record_gates=framework.record_gates,
+            composites=framework.composites,
+            choice_hubs=framework.choice_hubs,
+            hub_gates=(*framework.hub_gates, gate),
             reliances=reliances,
+            argument_types=framework.argument_types,
+            template_refs=framework.template_refs,
         )
     )
 
 
 def annotate_gate(
-    framework: DeCAF, gate_id: str, option_id: str, value: str | bool
+    framework: DeCAF,
+    gate_id: ArgId,
+    key: object,
+    value: bool,
 ) -> DeCAF:
-    """Append-only extension of a hub gate's partial value map for an unannotated option."""
-    gate = next((g for g in framework.gates if g.id == gate_id), None)
-    if gate is None or not isinstance(gate.template, HubTemplate) or gate.source_hub is None:
-        raise MoveError(f"annotate requires an existing hub gate: {gate_id!r}")
-    hub = next((h for h in framework.hubs if h.id == gate.source_hub), None)
-    if hub is None or option_id not in hub.options:
-        raise MoveError(f"option {option_id!r} does not belong to hub {gate.source_hub!r}")
-    if option_id in gate.beta:
-        raise MoveError(f"gate {gate_id!r} already annotates option {option_id!r}")
-    if not isinstance(value, bool):
-        dep = next((h for h in framework.hubs if h.id == value), None)
-        if dep is None or not dep.is_dependency:
-            raise MoveError(f"annotation must be a Boolean or dependency hub id: {value!r}")
-    updated = replace(gate, beta={**gate.beta, option_id: value})
+    """Append a single blank (`UNDEC`) mapping to a HubGate or BetaLookup RecordGate.
+
+    Strictly forbids overwriting an existing key or overriding a non-UNDEC `on_unknown`
+    policy (to modify or delete a decided mapping, attack the gate and create a new one).
+    """
+    if type(value) is not bool:
+        raise MoveError(f"annotate_gate value must be bool, got {value!r}")
+
+    hub_gate = next((g for g in framework.hub_gates if g.id == gate_id), None)
+    if hub_gate is not None:
+        if not isinstance(key, str):
+            raise MoveError("HubGate annotation key must be an option ArgId string")
+        if key in hub_gate.beta:
+            raise MoveError(
+                f"HubGate {gate_id!r} already maps {key!r}; attack the gate and create a new one"
+            )
+        updated_hg = HubGate(
+            hub_gate.id,
+            hub_gate.source_hub,
+            hub_gate.template,
+            {**hub_gate.beta, key: value},
+        )
+        return _admit(
+            DeCAF(
+                arguments=framework.arguments,
+                attacks=framework.attacks,
+                records=framework.records,
+                record_gates=framework.record_gates,
+                composites=framework.composites,
+                choice_hubs=framework.choice_hubs,
+                hub_gates=tuple(
+                    updated_hg if g.id == gate_id else g for g in framework.hub_gates
+                ),
+                reliances=framework.reliances,
+                argument_types=framework.argument_types,
+                template_refs=framework.template_refs,
+            )
+        )
+
+    rec_gate = next((g for g in framework.record_gates if g.id == gate_id), None)
+    if rec_gate is not None:
+        spec = rec_gate.matcher_spec
+        if spec is None or not hasattr(spec, "annotate"):
+            raise MoveError(
+                f"RecordGate {gate_id!r} does not expose an append-only beta lookup table"
+            )
+        new_spec, new_classifier = spec.annotate(key, value)
+        updated_rg = RecordGate(
+            id=rec_gate.id,
+            record_id=rec_gate.record_id,
+            scope=rec_gate.scope,
+            template=rec_gate.template,
+            classifier=new_classifier,
+            require_complete=rec_gate.require_complete,
+            purpose=rec_gate.purpose,
+            matcher_spec=new_spec,
+        )
+        return _admit(
+            DeCAF(
+                arguments=framework.arguments,
+                attacks=framework.attacks,
+                records=framework.records,
+                record_gates=tuple(
+                    updated_rg if g.id == gate_id else g for g in framework.record_gates
+                ),
+                composites=framework.composites,
+                choice_hubs=framework.choice_hubs,
+                hub_gates=framework.hub_gates,
+                reliances=framework.reliances,
+                argument_types=framework.argument_types,
+                template_refs=framework.template_refs,
+            )
+        )
+
+    raise MoveError(f"unknown gate {gate_id!r}")
+
+
+def add_reply(
+    framework: DeCAF,
+    arg_id: ArgId,
+    target_id: ArgId | None = None,
+    *,
+    mutual: bool = False,
+    reliances: Iterable[ArgId] = (),
+    argument_type: str | None = None,
+    template_refs: Mapping[str, ArgId] | None = None,
+) -> DeCAF:
+    """Append a fresh root argument or reply attack (one-way or mutual rebut) with reliances."""
+    _ensure_fresh(framework, arg_id)
+    new_attacks: list[AttackEdge] = []
+    if target_id is not None:
+        if target_id not in framework.arguments:
+            raise MoveError(f"unknown attack target {target_id!r}")
+        new_attacks.append(AttackEdge(arg_id, target_id, mutual=mutual))
+        if mutual:
+            new_attacks.append(AttackEdge(target_id, arg_id, mutual=True))
+    elif mutual:
+        raise MoveError("mutual reply requires target_id")
+    new_rels = tuple(Reliance(src, arg_id) for src in reliances)
+    types = dict(framework.argument_types)
+    if argument_type is not None:
+        types[arg_id] = argument_type
+    trefs = {k: dict(v) for k, v in framework.template_refs.items()}
+    if template_refs:
+        trefs[arg_id] = dict(template_refs)
     return _admit(
-        replace(
-            framework,
-            gates=tuple(updated if old.id == gate_id else old for old in framework.gates),
+        DeCAF(
+            arguments=framework.arguments | {arg_id},
+            attacks=(*framework.attacks, *new_attacks),
+            records=framework.records,
+            record_gates=framework.record_gates,
+            composites=framework.composites,
+            choice_hubs=framework.choice_hubs,
+            hub_gates=framework.hub_gates,
+            reliances=(*framework.reliances, *new_rels),
+            argument_types=types,
+            template_refs=trefs,
         )
     )
 
 
 @dataclass(frozen=True, slots=True)
 class MoveEvent:
-    """One append-only transaction. ``to_dict`` produces its JSON wire record."""
-
-    kind: MoveKind
-    arg_id: str
-    target_id: str | None = None
-    hub_id: str | None = None
-    hub_type: str | None = None
-    exhaustiveness_id: str | None = None
-    beta_value: bool | None = None
-    mutual: bool = False
-    reliances: tuple[str, ...] = ()
-    new_1hubs: tuple[Hub, ...] = ()
-    arg_type: str | None = None
-    edge_kind: EdgeKind | None = None
-    spec: Gate | None = None
-    option_id: str | None = None
-    annotation_value: str | bool | None = None
+    kind: str
+    payload: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "reliances", tuple(self.reliances))
-        object.__setattr__(self, "new_1hubs", tuple(self.new_1hubs))
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "kind": self.kind,
-            "arg_id": self.arg_id,
-            "target_id": self.target_id,
-            "hub_id": self.hub_id,
-            "hub_type": self.hub_type,
-            "exhaustiveness_id": self.exhaustiveness_id,
-            "beta_value": self.beta_value,
-            "mutual": self.mutual,
-            "reliances": list(self.reliances),
-            "arg_type": self.arg_type,
-            "new_1hubs": [
-                {
-                    "id": hub.id,
-                    "options": list(hub.options),
-                    "hub_type": hub.hub_type,
-                    "exhaustiveness": hub.exhaustiveness,
-                    "beta": dict(hub.beta) if hub.beta is not None else None,
-                }
-                for hub in self.new_1hubs
-            ],
-            "edge_kind": self.edge_kind,
-            "spec": None
-            if self.spec is None
-            else {
-                "id": self.spec.id,
-                "template": self.spec.template.value,
-                "source_hub": self.spec.source_hub,
-                "beta": dict(self.spec.beta),
-                "dependencies": list(self.spec.dependencies),
-                "weights": dict(self.spec.weights),
-                "threshold": self.spec.threshold,
-            },
-            "option_id": self.option_id,
-            "annotation_value": self.annotation_value,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, object]) -> MoveEvent:
-        try:
-            kind = data["kind"]
-            if kind not in ("reply", "dependency", "rival", "option", "gate", "annotate"):
-                raise ValueError("unknown move kind")
-            edge_kind = data.get("edge_kind")
-            if edge_kind not in (None, "attack", "reliance"):
-                raise ValueError("unknown gate edge kind")
-            raw_spec = data.get("spec")
-            spec = None if raw_spec is None else _decode_gate(raw_spec)
-            hubs = data.get("new_1hubs", [])
-            if not isinstance(hubs, list):
-                raise ValueError("new_1hubs must be an array")
-            raw_ann = data.get("annotation_value")
-            if raw_ann is not None and not isinstance(raw_ann, (bool, str)):
-                raise ValueError("annotation_value must be a Boolean, string, or null")
-            return cls(
-                kind,
-                _required_str(data["arg_id"]),
-                target_id=_maybe_str(data.get("target_id")),
-                hub_id=_maybe_str(data.get("hub_id")),
-                hub_type=_maybe_str(data.get("hub_type")),
-                exhaustiveness_id=_maybe_str(data.get("exhaustiveness_id")),
-                beta_value=_maybe_bool(data.get("beta_value")),
-                mutual=_required_bool(data.get("mutual", False)),
-                reliances=_strings(data.get("reliances", [])),
-                new_1hubs=tuple(_decode_hub(raw) for raw in hubs),
-                arg_type=_maybe_str(data.get("arg_type")),
-                edge_kind=edge_kind,
-                spec=spec,
-                option_id=_maybe_str(data.get("option_id")),
-                annotation_value=raw_ann,
-            )
-        except (AttributeError, KeyError, TypeError, ValueError) as error:
-            raise MoveError(f"invalid move record: {error}") from error
-
-
-def _required_str(value: object) -> str:
-    if not isinstance(value, str):
-        raise ValueError("expected a string")
-    return value
-
-
-def _maybe_str(value: object) -> str | None:
-    return None if value is None else _required_str(value)
-
-
-def _required_bool(value: object) -> bool:
-    if not isinstance(value, bool):
-        raise ValueError("expected a Boolean")
-    return value
-
-
-def _maybe_bool(value: object) -> bool | None:
-    return None if value is None else _required_bool(value)
-
-
-def _strings(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        raise ValueError("expected an array")
-    return tuple(_required_str(item) for item in value)
-
-
-def _object(value: object) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise ValueError("expected an object")
-    return {_required_str(key): item for key, item in value.items()}
-
-
-def _number(value: object) -> int | float:
-    if type(value) not in (int, float):
-        raise ValueError("expected a number")
-    return cast(int | float, value)
-
-
-def _decode_hub(value: object) -> Hub:
-    data = _object(value)
-    beta = data.get("beta")
-    return Hub(
-        _required_str(data["id"]),
-        _strings(data["options"]),
-        _required_str(data["hub_type"]),
-        _maybe_str(data.get("exhaustiveness")),
-        None if beta is None else {key: _required_bool(v) for key, v in _object(beta).items()},
-    )
-
-
-def _decode_gate(value: object) -> Gate:
-    data = _object(value)
-    name = _required_str(data["template"])
-    template: HubTemplate | DependencyTemplate
-    try:
-        template = HubTemplate(name)
-    except ValueError:
-        template = DependencyTemplate(name)
-    threshold = data.get("threshold")
-    beta = {
-        key: v if isinstance(v, bool) else _required_str(v)
-        for key, v in _object(data.get("beta", {})).items()
-    }
-    return Gate(
-        _required_str(data["id"]),
-        template,
-        _maybe_str(data.get("source_hub")),
-        beta,
-        _strings(data.get("dependencies", [])),
-        {key: _number(v) for key, v in _object(data.get("weights", {})).items()},
-        None if threshold is None else _number(threshold),
-    )
+        object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
 
 
 def apply_move(framework: DeCAF, event: MoveEvent) -> DeCAF:
-    kind = event.kind
-    if kind == "reply":
-        return add_reply(
-            framework,
-            event.arg_id,
-            event.target_id,
-            mutual=event.mutual,
-            reliances=event.reliances,
-            new_1hubs=event.new_1hubs,
-            arg_type=event.arg_type,
-        )
-    if kind == "gate" and event.target_id is not None and event.edge_kind and event.spec:
-        return add_gate(framework, event.arg_id, event.target_id, event.edge_kind, event.spec)
-    if (
-        kind == "annotate"
-        and event.option_id is not None
-        and event.annotation_value is not None
-    ):
-        return annotate_gate(framework, event.arg_id, event.option_id, event.annotation_value)
-    if event.hub_id is not None:
-        if kind == "dependency" and event.hub_type is not None:
-            return add_dependency(framework, event.hub_id, event.arg_id, event.hub_type)
-        if kind == "option":
-            return add_option(
+    """Apply one serialised MoveEvent to a DeCAF."""
+    p = event.payload
+    match event.kind:
+        case "record":
+            var_raw = p.get("variable")
+            subj_raw = p.get("subject")
+            return add_record(
                 framework,
-                event.hub_id,
-                event.arg_id,
-                hub_type=event.hub_type,
-                exhaustiveness_id=event.exhaustiveness_id,
+                str(p["record_id"]),
+                variable=var_raw if isinstance(var_raw, str) else None,
+                subject=subj_raw if isinstance(subj_raw, str) else None,
             )
-        if kind == "rival" and event.beta_value is not None:
-            return add_rival(
+        case "entry":
+            rank_val = p.get("rank")
+            rels = p.get("reliances", ())
+            assert isinstance(rels, Iterable)
+            return add_entry(
                 framework,
-                event.hub_id,
-                event.arg_id,
-                event.beta_value,
-                hub_type=event.hub_type,
-                exhaustiveness_id=event.exhaustiveness_id,
+                str(p["record_id"]),
+                str(p["entry_id"]),
+                value=p.get("value"),
+                rank=rank_val if isinstance(rank_val, (int, float, Fraction)) else None,
+                metadata=p.get("metadata"),
+                reliances=tuple(str(r) for r in rels),
             )
-    raise MoveError(f"missing or invalid fields for {kind!r} event")
+        case "missing_gap":
+            rank_val = p.get("rank")
+            return add_missing_gap(
+                framework,
+                str(p["record_id"]),
+                str(p["gap_id"]),
+                rank=rank_val if isinstance(rank_val, (int, float, Fraction)) else None,
+                metadata=p.get("metadata"),
+            )
+        case "supersede":
+            br = p.get("bar_rank")
+            er = p.get("entry_rank")
+            return add_supersede(
+                framework,
+                str(p["record_id"]),
+                str(p["bar_id"]),
+                str(p["entry_id"]),
+                value=p.get("value"),
+                bar_rank=br if isinstance(br, (int, float, Fraction)) else None,
+                entry_rank=er if isinstance(er, (int, float, Fraction)) else None,
+                scheme=str(p.get("scheme", "supersede")),
+                metadata=p.get("metadata"),
+            )
+        case "open_inquiry":
+            rk = p.get("rank")
+            brk = p.get("bar_rank")
+            pl = p.get("pending_lock_id")
+            sb = p.get("supersede_bar_id")
+            return open_inquiry(
+                framework,
+                str(p["record_id"]),
+                str(p["inquiry_id"]),
+                pending_lock_id=str(pl) if pl is not None else None,
+                value=p.get("value"),
+                rank=rk if isinstance(rk, (int, float, Fraction)) else None,
+                metadata=p.get("metadata"),
+                supersede_bar_id=str(sb) if sb is not None else None,
+                bar_rank=brk if isinstance(brk, (int, float, Fraction)) else None,
+                bar_scheme=str(p.get("bar_scheme", "supersede")),
+            )
+        case "confirm_inquiry":
+            return confirm_inquiry(
+                framework,
+                str(p["record_id"]),
+                str(p["inquiry_id"]),
+                str(p["confirm_id"]),
+                value=p.get("value"),
+                metadata=p.get("metadata"),
+            )
+        case "refute_inquiry":
+            return refute_inquiry(
+                framework,
+                str(p["record_id"]),
+                str(p["inquiry_id"]),
+                str(p["refute_id"]),
+            )
+        case "record_gate":
+            clf = p["classifier"]
+            assert callable(clf)
+            classifier: Callable[[RecordEntry], Label] = clf
+            rels = p.get("reliances", ())
+            assert isinstance(rels, Iterable)
+            gate = RecordGate(
+                id=str(p["gate_id"]),
+                record_id=str(p["record_id"]),
+                scope=RecordScope(str(p.get("scope", RecordScope.ACTIVE))),
+                template=RecordTemplate(str(p.get("template", RecordTemplate.ALL))),
+                classifier=classifier,
+                require_complete=bool(p.get("require_complete", False)),
+                purpose=str(p.get("purpose", "")),
+                matcher_spec=p.get("matcher_spec"),
+            )
+            return add_record_gate(framework, gate, reliances=tuple(str(r) for r in rels))
+        case "composite":
+            inps = p["inputs"]
+            assert isinstance(inps, Iterable)
+            weights_raw = p.get("weights", {})
+            assert isinstance(weights_raw, Mapping)
+            weights: dict[str, int | float | Fraction] = {
+                str(k): v for k, v in weights_raw.items()
+            }
+            thr = p.get("threshold")
+            rels = p.get("reliances", ())
+            assert isinstance(rels, Iterable)
+            cgate = CompositeGate(
+                id=str(p["gate_id"]),
+                template=CompositeTemplate(str(p["template"])),
+                inputs=tuple(str(i) for i in inps),
+                weights=weights,
+                threshold=thr if isinstance(thr, (int, float, Fraction)) else None,
+                purpose=str(p.get("purpose", "")),
+            )
+            return add_composite(framework, cgate, reliances=tuple(str(r) for r in rels))
+        case "choice_option":
+            rels = p.get("reliances", ())
+            assert isinstance(rels, Iterable)
+            trefs = p.get("template_refs")
+            return add_choice_option(
+                framework,
+                str(p["hub_id"]),
+                str(p["option_id"]),
+                hub_type=str(p.get("hub_type", "action_choice")),
+                reliances=tuple(str(r) for r in rels),
+                template_refs=dict(trefs) if isinstance(trefs, Mapping) else None,
+            )
+        case "hub_gate":
+            beta_raw = p.get("beta", {})
+            assert isinstance(beta_raw, Mapping)
+            hgate = HubGate(
+                id=str(p["gate_id"]),
+                source_hub=str(p["source_hub"]),
+                template=HubTemplate(str(p.get("template", HubTemplate.ALL))),
+                beta={str(k): bool(v) for k, v in beta_raw.items()},
+            )
+            return add_hub_gate(
+                framework,
+                hgate,
+                str(p["target_id"]),
+                edge_kind=str(p.get("edge_kind", "attack")),
+            )
+        case "annotate":
+            return annotate_gate(
+                framework,
+                str(p["gate_id"]),
+                p["key"],
+                bool(p["value"]),
+            )
+        case "reply":
+            target = p.get("target_id")
+            rels = p.get("reliances", ())
+            assert isinstance(rels, Iterable)
+            atype = p.get("argument_type")
+            trefs = p.get("template_refs")
+            return add_reply(
+                framework,
+                str(p["arg_id"]),
+                str(target) if target is not None else None,
+                mutual=bool(p.get("mutual", False)),
+                reliances=tuple(str(r) for r in rels),
+                argument_type=str(atype) if atype is not None else None,
+                template_refs=dict(trefs) if isinstance(trefs, Mapping) else None,
+            )
+    raise MoveError(f"unknown MoveEvent kind {event.kind!r}")
 
 
-def replay(events: Iterable[MoveEvent], *, prefix: int | None = None) -> DeCAF:
-    """Replay exactly the first ``prefix`` events, or the whole stream when omitted."""
-    if prefix is not None and prefix < 0:
-        raise MoveError("prefix length must be non-negative")
-    framework = DeCAF()
-    count = 0
-    for event in islice(events, prefix):
-        framework = apply_move(framework, event)
-        count += 1
-    if prefix is not None and count != prefix:
-        raise MoveError("prefix length exceeds the event log")
-    return framework
+def replay(events: Iterable[MoveEvent], initial: DeCAF | None = None) -> DeCAF:
+    """Deterministically replay a prefix or full sequence of MoveEvents."""
+    fw = DeCAF() if initial is None else initial
+    for event in events:
+        fw = apply_move(fw, event)
+    return fw

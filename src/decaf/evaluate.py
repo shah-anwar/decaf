@@ -1,23 +1,39 @@
-"""Bottom-up, read-once, and cutset-conditioned DeCAF evaluation."""
+"""Bottom-up, read-once, and cutset-conditioned DeCAF v0.7.0 evaluation."""
 
 from __future__ import annotations
 
 from collections import ChainMap
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import product
 from math import prod
 
 from .errors import DecafError
 from .flatten import _grounded
 from .templates import (
-    dependency_value,
+    active_winners_2val,
+    composite_value,
     fixed_choice_value,
+    fixed_record_gate_value,
     hub_state,
     hub_value,
-    is_resolution_template,
+    is_resolution_hub_template,
     option_value,
+    record_gate_value,
+    record_state,
 )
-from .types import Choice, DeCAF, EvaluationResult, HubState, HubTemplate, Label, WorldTrace
+from .types import (
+    Choice,
+    DeCAF,
+    EntryKind,
+    EvaluationResult,
+    HubState,
+    Label,
+    Record,
+    RecordState,
+    RecordWorld,
+    WorldTrace,
+)
 from .validation import MacroGraph, Vertex, validate
 
 __all__ = [
@@ -32,32 +48,130 @@ __all__ = [
 ]
 
 _Node = tuple[str, str]
+_COND_KINDS = frozenset(("hub", "record", "gate"))
 
 
 @dataclass(slots=True)
 class _Tree:
     arguments: tuple[str, ...]
     attacks: list[tuple[_Node, _Node]] = field(default_factory=list)
-    gates: list[str] = field(default_factory=list)
-    emitters: set[str] = field(default_factory=set)
+    record_gates: list[str] = field(default_factory=list)
+    composites: list[str] = field(default_factory=list)
+    hub_gates: list[str] = field(default_factory=list)
+    external_reliances: set[str] = field(default_factory=set)
     helpers: list[_Node] = field(default_factory=list)
 
 
 @dataclass(slots=True)
 class _State:
     labels: ChainMap[str, Label] = field(default_factory=ChainMap)
-    emitters: ChainMap[str, Label] = field(default_factory=ChainMap)
     values: ChainMap[str, Label] = field(default_factory=ChainMap)
     hubs: ChainMap[str, HubState] = field(default_factory=ChainMap)
+    records: ChainMap[str, RecordState] = field(default_factory=ChainMap)
     choices: dict[str, Choice] = field(default_factory=dict)
+    record_worlds: dict[str, RecordWorld] = field(default_factory=dict)
+    gate_choices: dict[str, Label] = field(default_factory=dict)
 
     def branch(self) -> _State:
         return _State(
             self.labels.new_child(),
-            self.emitters.new_child(),
             self.values.new_child(),
             self.hubs.new_child(),
+            self.records.new_child(),
         )
+
+
+def _record_worlds(
+    record: Record,
+    labels: Mapping[str, Label],
+    *,
+    has_active: bool,
+    has_history: bool,
+) -> tuple[RecordWorld, ...]:
+    """Enumerate all legal worlds for conditioning on a Record vertex."""
+    state = record_state(record, labels)
+    if not has_history:
+        if not has_active:
+            return (RecordWorld(None),)
+        return tuple(
+            RecordWorld(choice)
+            for choice in sorted(state.active_worlds, key=lambda c: (c is None, c or ""))
+        )
+
+    # Record has History gates (and possibly Active gates too):
+    # branch over UNDEC entries (and bars if Active gates also read this record).
+    entry_ids = [e.arg_id for e in record.entries]
+    undec_entries = [eid for eid in entry_ids if labels[eid] is Label.UNDEC]
+    bar_ids = [b.arg_id for b in record.supersedes] if has_active else []
+    undec_bars = [bid for bid in bar_ids if labels[bid] is Label.UNDEC]
+
+    worlds_seen: set[tuple[Choice, tuple[tuple[str, bool], ...]]] = set()
+    result: list[RecordWorld] = []
+    for e_bits in product((False, True), repeat=len(undec_entries)):
+        entry_truths = {eid: labels[eid] is Label.IN for eid in entry_ids}
+        for eid, bit in zip(undec_entries, e_bits, strict=True):
+            entry_truths[eid] = bit
+        truth_key = tuple((eid, entry_truths[eid]) for eid in entry_ids)
+
+        if not has_active:
+            key: tuple[Choice, tuple[tuple[str, bool], ...]] = (None, truth_key)
+            if key not in worlds_seen:
+                worlds_seen.add(key)
+                result.append(RecordWorld(None, entry_truths))
+            continue
+
+        for b_bits in product((False, True), repeat=len(undec_bars)):
+            bar_truths = {bid: labels[bid] is Label.IN for bid in bar_ids}
+            for bid, bit in zip(undec_bars, b_bits, strict=True):
+                bar_truths[bid] = bit
+            winners = active_winners_2val(record, entry_truths, bar_truths)
+            choices: tuple[Choice, ...] = (
+                tuple(sorted(winners)) if winners else (None,)
+            )
+            for ch in choices:
+                key = (ch, truth_key)
+                if key not in worlds_seen:
+                    worlds_seen.add(key)
+                    result.append(RecordWorld(ch, entry_truths))
+    return tuple(result)
+
+
+def _domain_size(
+    graph: MacroGraph,
+    vertex: Vertex,
+    labels: Mapping[str, Label],
+    hub_states: Mapping[str, HubState],
+    record_states: Mapping[str, RecordState],
+) -> int:
+    kind, name = vertex
+    if kind == "hub":
+        return len(hub_states[name].worlds)
+    if kind == "gate":
+        return 2 if labels[name] is Label.UNDEC else 1
+    if kind == "record":
+        has_act = name in graph.record_has_active_gates
+        has_hist = name in graph.record_has_history_gates
+        if not has_hist:
+            return len(record_states[name].active_worlds) if has_act else 1
+        return len(
+            _record_worlds(
+                graph.records[name],
+                labels,
+                has_active=has_act,
+                has_history=has_hist,
+            )
+        )
+    return 1
+
+
+def _cond_vertex_of(graph: MacroGraph, name: str) -> Vertex:
+    if name in graph.choice_hubs:
+        return ("hub", name)
+    if name in graph.records:
+        return ("record", name)
+    if name in graph.record_gates or name in graph.composites:
+        return ("gate", name)
+    raise DecafError(f"unknown conditioning variable: {name!r}")
 
 
 class _Engine:
@@ -67,73 +181,89 @@ class _Engine:
         for edge in framework.attacks:
             tree = self.trees[self.graph.tree_of[edge.source]]
             tree.attacks.append((("arg", edge.source), ("arg", edge.target)))
-        for gate in framework.gates:
-            tree = self.trees[self.graph.tree_of[gate.id]]
-            tree.gates.append(gate.id)
-            tree.attacks.append((("virtual", gate.id), ("arg", gate.id)))
+        for rg in framework.record_gates:
+            tree = self.trees[self.graph.tree_of[rg.id]]
+            tree.record_gates.append(rg.id)
+            tree.attacks.append((("virtual", rg.id), ("arg", rg.id)))
+        for cg in framework.composites:
+            tree = self.trees[self.graph.tree_of[cg.id]]
+            tree.composites.append(cg.id)
+            tree.attacks.append((("virtual", cg.id), ("arg", cg.id)))
+        for hg in framework.hub_gates:
+            tree = self.trees[self.graph.tree_of[hg.id]]
+            tree.hub_gates.append(hg.id)
+            tree.attacks.append((("virtual", hg.id), ("arg", hg.id)))
         for link in framework.reliances:
             tree = self.trees[self.graph.tree_of[link.target]]
-            if link.source in self.graph.gates:
-                helper = ("gate reliance", link.source)
+            if link.source in self.graph.hub_gates:
+                helper = ("hub_gate_rel", link.source)
                 tree.helpers.append(helper)
                 tree.attacks.append((("arg", link.source), helper))
+                tree.attacks.append((helper, ("arg", link.target)))
             else:
-                helper = ("emitter reliance", link.source)
-                tree.emitters.add(link.source)
-            tree.attacks.append((helper, ("arg", link.target)))
+                # 1-to-many reliance from a RecordGate or CompositeGate ("gate", source).
+                helper = ("ext_rel", link.source)
+                tree.external_reliances.add(link.source)
+                tree.attacks.append((helper, ("arg", link.target)))
+
+    def _gate_output(self, gate_id: str, state: _State) -> Label:
+        if gate_id in state.gate_choices:
+            return state.gate_choices[gate_id]
+        return state.labels[gate_id]
 
     def step(self, vertex: Vertex, state: _State) -> None:
         kind, name = vertex
         if kind == "hub":
-            hub = self.graph.hubs[name]
-            current = state.hubs[name] = hub_state(hub, state.labels)
-            if hub.beta is not None:
-                if name in state.choices:
-                    choice = state.choices[name]
-                    state.emitters[name] = (
-                        Label.IN if choice is not None and hub.beta[choice] else Label.OUT
-                    )
-                else:
-                    values = {
-                        arg: option_value(hub.beta[arg], state.emitters)
-                        for arg in current.survivors
-                    }
-                    state.emitters[name] = hub_value(HubTemplate.ALL, current, values)
+            hub = self.graph.choice_hubs[name]
+            state.hubs[name] = hub_state(hub, state.labels)
+            return
+        if kind == "record":
+            rec = self.graph.records[name]
+            state.records[name] = record_state(rec, state.labels)
+            return
+        if kind == "gate":
             return
 
         tree = self.trees[name]
-        fixed = {
-            ("emitter reliance", source): state.emitters[source].complement()
-            for source in tree.emitters
+        fixed: dict[_Node, Label] = {
+            ("ext_rel", source): self._gate_output(source, state).complement()
+            for source in tree.external_reliances
         }
-        for gate_id in tree.gates:
-            value = state.values[gate_id] = self.template_value(gate_id, state)
-            fixed[("virtual", gate_id)] = value.complement()
+        for rg_id in tree.record_gates:
+            rg = self.graph.record_gates[rg_id]
+            rec = self.graph.records[rg.record_id]
+            if rg.record_id in state.record_worlds:
+                val = fixed_record_gate_value(rg, rec, state.record_worlds[rg.record_id])
+            else:
+                val = record_gate_value(rg, rec, state.records[rg.record_id])
+            state.values[rg_id] = val
+            fixed[("virtual", rg_id)] = val.complement()
+        for cg_id in tree.composites:
+            cg = self.graph.composites[cg_id]
+            inputs = {inp: self._gate_output(inp, state) for inp in cg.inputs}
+            val = composite_value(cg, inputs)
+            state.values[cg_id] = val
+            fixed[("virtual", cg_id)] = val.complement()
+        for hg_id in tree.hub_gates:
+            hg = self.graph.hub_gates[hg_id]
+            if hg.source_hub in state.choices and is_resolution_hub_template(hg.template):
+                choice = state.choices[hg.source_hub]
+                opt_val = (
+                    Label.UNDEC if choice is None else option_value(hg.beta.get(choice))
+                )
+                val = fixed_choice_value(hg.template, choice, opt_val)
+            else:
+                current = state.hubs[hg.source_hub]
+                opt_vals = {
+                    arg: option_value(hg.beta.get(arg)) for arg in current.survivors
+                }
+                val = hub_value(hg.template, current, opt_vals)
+            state.values[hg_id] = val
+            fixed[("virtual", hg_id)] = val.complement()
+
         arguments = [("arg", arg) for arg in tree.arguments]
         local = _grounded((*arguments, *tree.helpers, *fixed), tree.attacks, fixed)
         state.labels.update((arg, local[("arg", arg)]) for arg in tree.arguments)
-
-    def template_value(self, gate_id: str, state: _State) -> Label:
-        gate = self.graph.gates[gate_id]
-        template = gate.template
-        if not isinstance(template, HubTemplate):
-            inputs = {hub_id: state.emitters[hub_id] for hub_id in gate.dependencies}
-            return dependency_value(gate, inputs)
-        source = gate.source_hub
-        assert source is not None
-        if source in state.choices and is_resolution_template(template):
-            choice = state.choices[source]
-            value = (
-                Label.UNDEC
-                if choice is None
-                else option_value(gate.beta.get(choice), state.emitters)
-            )
-            return fixed_choice_value(template, choice, value)
-        current = state.hubs[source]
-        values = {
-            arg: option_value(gate.beta.get(arg), state.emitters) for arg in current.survivors
-        }
-        return hub_value(template, current, values)
 
     def baseline(self) -> _State:
         state = _State()
@@ -144,18 +274,14 @@ class _Engine:
     def sweep(
         self,
         order: tuple[Vertex, ...],
-        selected: frozenset[str],
+        selected: frozenset[Vertex],
         baseline: _State,
     ) -> Iterator[_State]:
         """Yield admissible completed runs; each prefix is evaluated once."""
         state = baseline.branch()
-        stops = [
-            i for i, (kind, name) in enumerate(order) if kind == "hub" and name in selected
-        ]
+        stops = [i for i, vertex in enumerate(order) if vertex in selected]
         stops.append(len(order))
-        # A shared scratch state is safe: before entering a new branch every
-        # overwritten value is recomputed in topological order before it is read.
-        stack: list[Iterator[Choice]] = []
+        stack: list[Iterator[object]] = []
         depth = start = 0
         while depth >= 0:
             stop = stops[depth]
@@ -166,27 +292,62 @@ class _Engine:
                     yield state
                     depth -= 1
                     continue
-                hub = self.graph.hubs[order[stop][1]]
-                worlds = hub_state(hub, state.labels).worlds
-                stack.append(
-                    iter(sorted(worlds, key=lambda choice: (choice is None, choice or "")))
-                )
-            hub_id = order[stop][1]
-            for choice in stack[depth]:
-                state.choices[hub_id] = choice
+                kind, name = order[stop]
+                if kind == "hub":
+                    worlds = hub_state(self.graph.choice_hubs[name], state.labels).worlds
+                    stack.append(
+                        iter(sorted(worlds, key=lambda c: (c is None, c or "")))
+                    )
+                elif kind == "record":
+                    rworlds = _record_worlds(
+                        self.graph.records[name],
+                        state.labels,
+                        has_active=name in self.graph.record_has_active_gates,
+                        has_history=name in self.graph.record_has_history_gates,
+                    )
+                    stack.append(iter(rworlds))
+                else:
+                    assert kind == "gate"
+                    cur = state.labels[name]
+                    gworlds = (Label.OUT, Label.IN) if cur is Label.UNDEC else (cur,)
+                    stack.append(iter(gworlds))
+            kind, name = order[stop]
+            for val in stack[depth]:
+                if kind == "hub":
+                    assert val is None or isinstance(val, str)
+                    state.choices[name] = val
+                elif kind == "record":
+                    assert isinstance(val, RecordWorld)
+                    state.record_worlds[name] = val
+                else:
+                    assert isinstance(val, Label)
+                    state.gate_choices[name] = val
                 depth += 1
                 start = stop
                 break
             else:
-                del state.choices[hub_id]
+                if kind == "hub":
+                    state.choices.pop(name, None)
+                elif kind == "record":
+                    state.record_worlds.pop(name, None)
+                else:
+                    state.gate_choices.pop(name, None)
                 stack.pop()
                 depth -= 1
 
 
 def _reduce(
-    graph: MacroGraph, states: Mapping[str, HubState]
+    graph: MacroGraph,
+    labels: Mapping[str, Label],
+    hub_states: Mapping[str, HubState],
+    record_states: Mapping[str, RecordState],
 ) -> dict[Vertex, tuple[Vertex, ...]]:
-    removed = {("hub", name) for name in graph.hubs if len(states[name].worlds) == 1}
+    removed = {
+        vertex
+        for vertex in graph.topological_order
+        if vertex[0] in _COND_KINDS
+        and _domain_size(graph, vertex, labels, hub_states, record_states) == 1
+    }
     return {
         vertex: tuple(target for target in graph.outgoing[vertex] if target not in removed)
         for vertex in graph.topological_order
@@ -197,8 +358,8 @@ def _reduce(
 def reduced_macro_graph(
     framework: DeCAF, result: EvaluationResult
 ) -> dict[Vertex, tuple[Vertex, ...]]:
-    """Return Definition 10's reduced multigraph from a per-hub result, in topological order."""
-    return _reduce(validate(framework), result.hub_states)
+    """Return Definition 10's reduced multigraph from a baseline result, in topological order."""
+    return _reduce(validate(framework), result.labels, result.hub_states, result.record_states)
 
 
 def _paths(
@@ -222,7 +383,8 @@ def _forks(outgoing: Mapping[Vertex, tuple[Vertex, ...]]) -> frozenset[str]:
     return frozenset(
         vertex[1]
         for vertex in outgoing
-        if vertex[0] == "hub" and 2 in _paths(outgoing, vertex, frozenset())[0].values()
+        if vertex[0] in _COND_KINDS
+        and 2 in _paths(outgoing, vertex, frozenset())[0].values()
     )
 
 
@@ -230,7 +392,7 @@ def compute_fork_set(framework: DeCAF, result: EvaluationResult) -> frozenset[st
     return _forks(reduced_macro_graph(framework, result))
 
 
-def _has_immediate_fork(outgoing: Mapping[Vertex, tuple[Vertex, ...]], hub: Vertex) -> bool:
+def _has_immediate_fork(outgoing: Mapping[Vertex, tuple[Vertex, ...]], source: Vertex) -> bool:
     arrivals: dict[Vertex, tuple[int, bool]] = {}
 
     def record(vertex: Vertex, index: int) -> None:
@@ -238,8 +400,7 @@ def _has_immediate_fork(outgoing: Mapping[Vertex, tuple[Vertex, ...]], hub: Vert
         if first != index:
             arrivals[vertex] = (first, True)
 
-    # Index outgoing edges by position so parallel feeds remain distinct.
-    for index, target in enumerate(outgoing[hub]):
+    for index, target in enumerate(outgoing[source]):
         record(target, index)
     for vertex, targets in outgoing.items():
         arrival = arrivals.get(vertex)
@@ -257,7 +418,9 @@ def _min_conditioning_set(outgoing: dict[Vertex, tuple[Vertex, ...]]) -> frozens
     selected = {
         vertex
         for vertex, targets in outgoing.items()
-        if vertex[0] == "hub" and len(targets) >= 2 and _has_immediate_fork(outgoing, vertex)
+        if vertex[0] in _COND_KINDS
+        and len(targets) >= 2
+        and _has_immediate_fork(outgoing, vertex)
     }
     reaches_selected: dict[Vertex, bool] = {}
     for vertex in reversed(outgoing):
@@ -265,63 +428,52 @@ def _min_conditioning_set(outgoing: dict[Vertex, tuple[Vertex, ...]]) -> frozens
         reaches_selected[vertex] = any(
             target in selected or reaches_selected[target] for target in targets
         )
-        if vertex[0] == "hub" and len(targets) >= 2 and reaches_selected[vertex]:
+        if vertex[0] in _COND_KINDS and len(targets) >= 2 and reaches_selected[vertex]:
             selected.add(vertex)
     return frozenset(vertex[1] for vertex in selected)
 
 
 def compute_min_conditioning_set(framework: DeCAF, result: EvaluationResult) -> frozenset[str]:
-    """Find the unique least structural conditioning set from a per-hub result.
-
-    Immediate forks are mandatory. Any hub that branches and can reach a
-    mandatory hub is also forced by the conditioning laws. The passes over
-    the reduced multigraph take O(|H| * N) time and O(N) extra space.
-    """
+    """Find the unique least structural conditioning set K_min from a baseline result."""
     return _min_conditioning_set(reduced_macro_graph(framework, result))
 
 
-def _check_hubs(graph: MacroGraph, hubs: Iterable[str]) -> frozenset[str]:
-    selected = frozenset(hubs)
-    if not selected <= graph.hubs.keys():
-        raise DecafError(f"unknown conditioning hubs: {sorted(selected - graph.hubs.keys())}")
-    return selected
+def _check_vars(graph: MacroGraph, names: Iterable[str]) -> frozenset[Vertex]:
+    return frozenset(_cond_vertex_of(graph, name) for name in names)
 
 
 def conditioning_conditions(
     framework: DeCAF,
     result: EvaluationResult,
-    hubs: Iterable[str],
+    variables: Iterable[str],
 ) -> tuple[bool, bool]:
     """Check Definition 10(a) and (b) independently, including parallel paths."""
     graph = validate(framework)
-    outgoing = _reduce(graph, result.hub_states)
-    selected: frozenset[Vertex] = frozenset(("hub", hub) for hub in _check_hubs(graph, hubs))
+    outgoing = _reduce(graph, result.labels, result.hub_states, result.record_states)
+    selected = _check_vars(graph, variables)
     a = b = True
     for vertex in outgoing:
-        if vertex[0] != "hub" or vertex in selected:
+        if vertex[0] not in _COND_KINDS or vertex in selected:
             continue
         counts, min_lengths = _paths(outgoing, vertex, selected)
         a = a and 2 not in counts.values()
         hits = selected & counts.keys()
         if hits:
-            # Every path covers the reachable set iff even the shortest path
-            # visits every reachable vertex. A DAG path never repeats a vertex.
             b = b and len(hits) == 1 and min_lengths[next(iter(hits))] == len(counts)
     return a, b
 
 
 def is_conditioning_set(
-    framework: DeCAF, result: EvaluationResult, hubs: Iterable[str]
+    framework: DeCAF, result: EvaluationResult, variables: Iterable[str]
 ) -> bool:
-    return all(conditioning_conditions(framework, result, hubs))
+    return all(conditioning_conditions(framework, result, variables))
 
 
 def is_read_once(framework: DeCAF, result: EvaluationResult) -> bool:
     return not compute_fork_set(framework, result)
 
 
-def _cone(graph: MacroGraph, hub: str) -> set[Vertex]:
-    start: Vertex = ("hub", hub)
+def _cone(graph: MacroGraph, start: Vertex) -> set[Vertex]:
     seen = {start}
     stack = [start]
     while stack:
@@ -333,43 +485,41 @@ def _cone(graph: MacroGraph, hub: str) -> set[Vertex]:
 
 
 def _components(
-    cones: Mapping[str, set[Vertex]],
-) -> Iterator[tuple[tuple[str, ...], dict[str, set[Vertex]]]]:
-    seen: dict[Vertex, str] = {}
-    parent = {hub: hub for hub in cones}
+    cones: Mapping[Vertex, set[Vertex]],
+) -> Iterator[tuple[tuple[Vertex, ...], dict[Vertex, set[Vertex]]]]:
+    seen: dict[Vertex, Vertex] = {}
+    parent = {v: v for v in cones}
 
-    def root(hub: str) -> str:
-        while hub != parent[hub]:
-            parent[hub] = parent[parent[hub]]
-            hub = parent[hub]
-        return hub
+    def root(v: Vertex) -> Vertex:
+        while v != parent[v]:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
 
-    for hub, cone in cones.items():
+    for v, cone in cones.items():
         for vertex in cone:
-            owner = seen.setdefault(vertex, hub)
-            parent[root(owner)] = root(hub)
-    groups: dict[str, list[str]] = {}
-    for hub in cones:
-        groups.setdefault(root(hub), []).append(hub)
+            owner = seen.setdefault(vertex, v)
+            parent[root(owner)] = root(v)
+    groups: dict[Vertex, list[Vertex]] = {}
+    for v in cones:
+        groups.setdefault(root(v), []).append(v)
     for group in groups.values():
-        yield tuple(group), {hub: cones[hub] for hub in group}
+        yield tuple(group), {v: cones[v] for v in group}
 
 
 def _choose_subset(
-    cones: Mapping[str, set[Vertex]],
-    states: Mapping[str, HubState],
+    graph: MacroGraph,
+    cones: Mapping[Vertex, set[Vertex]],
+    baseline: _State,
     budget: int,
-) -> dict[str, set[Vertex]]:
-    """Select the longest topological prefix whose component pass bound fits `budget`.
-
-    Stopping at the first prefix exceeding `budget` guarantees nested selection
-    (B1 <= B2 => K(B1) <= K(B2)), which pairs with precision monotonicity
-    (Theorem 2(1)) for monotonic anytime refinement under increasing pass budgets.
-    """
-    widths = {hub: len(states[hub].worlds) for hub in cones}
-    chosen: dict[str, set[Vertex]] = {}
-    for hub, cone in cones.items():
-        candidate = {**chosen, hub: cone}
+) -> dict[Vertex, set[Vertex]]:
+    widths = {
+        v: _domain_size(graph, v, baseline.labels, baseline.hubs, baseline.records)
+        for v in cones
+    }
+    chosen: dict[Vertex, set[Vertex]] = {}
+    for v, cone in cones.items():
+        candidate = {**chosen, v: cone}
         passes = sum(
             prod(widths[name] for name in group) for group, _ in _components(candidate)
         )
@@ -391,25 +541,39 @@ def _merge(output: dict[str, Label], run: Mapping[str, Label], first: bool) -> N
 def _result(
     graph: MacroGraph,
     labels: dict[str, Label],
-    emitters: dict[str, Label],
     values: dict[str, Label],
     selected: frozenset[str] = frozenset(),
     count: int = 0,
     omitted: frozenset[Vertex] = frozenset(),
     traces: tuple[WorldTrace, ...] = (),
 ) -> EvaluationResult:
-    states = {name: hub_state(hub, labels) for name, hub in graph.hubs.items()}
+    h_states = {name: hub_state(hub, labels) for name, hub in graph.choice_hubs.items()}
+    r_states = {name: record_state(rec, labels) for name, rec in graph.records.items()}
     display = labels.copy()
-    for name, hub in graph.hubs.items():
-        current = states[name]
+    for name, hub in graph.choice_hubs.items():
+        current = h_states[name]
         committed = (
             len(current.clean) == 1
             and current.clean == current.survivors
-            and current.exhaustive
+            and current.non_empty
         )
         for arg in hub.options:
             if arg in current.survivors:
                 display[arg] = Label.IN if committed else Label.UNDEC
+    for name, rec in graph.records.items():
+        rstate = r_states[name]
+        committed = (
+            len(rstate.active_clean) == 1
+            and rstate.active_clean == rstate.active_survivors
+        )
+        for entry in rec.entries:
+            if entry.kind is EntryKind.MISSING:
+                continue
+            if entry.arg_id in rstate.active_survivors:
+                display[entry.arg_id] = Label.IN if committed else Label.UNDEC
+            elif labels[entry.arg_id] is not Label.OUT:
+                # Suppressed in Active scope.
+                display[entry.arg_id] = Label.OUT
     budget_undec = frozenset(
         arg
         for kind, name in omitted
@@ -418,24 +582,24 @@ def _result(
         if labels[arg] is Label.UNDEC
     )
     return EvaluationResult(
-        labels,
-        display,
-        emitters,
-        values,
-        states,
-        selected,
-        count,
-        bool(omitted),
-        budget_undec,
-        traces,
+        labels=labels,
+        display_labels=display,
+        template_values=values,
+        hub_states=h_states,
+        record_states=r_states,
+        conditioning_set=selected,
+        world_count=count,
+        budget_exhausted=bool(omitted),
+        budget_undec=budget_undec,
+        world_traces=traces,
     )
 
 
 def evaluate(framework: DeCAF) -> EvaluationResult:
-    """Compute the unconditioned per-hub labelling (Definition 7)."""
+    """Compute the unconditioned per-component labelling L."""
     engine = _Engine(framework)
     state = engine.baseline()
-    return _result(engine.graph, dict(state.labels), dict(state.emitters), dict(state.values))
+    return _result(engine.graph, dict(state.labels), dict(state.values))
 
 
 def evaluate_conditioned(
@@ -445,31 +609,27 @@ def evaluate_conditioned(
     max_worlds: int | None = None,
     trace: bool = False,
 ) -> EvaluationResult:
-    """Condition on the given hubs (the unique minimum conditioning set K_min when omitted).
-
-    The optional global budget counts completed component passes. A nested
-    topological prefix whose baseline component-product sum fits the budget is
-    selected globally, guaranteeing K(B1) <= K(B2) for all B1 <= B2.
-    """
+    """Condition on the given variables (unique minimum K_min when omitted)."""
     if max_worlds is not None and (type(max_worlds) is not int or max_worlds < 0):
         raise DecafError("max_worlds must be a non-negative integer or None")
     engine = _Engine(framework)
     graph = engine.graph
     baseline = engine.baseline()
-    requested = (
-        _min_conditioning_set(_reduce(graph, baseline.hubs))
-        if conditioning_set is None
-        else _check_hubs(graph, conditioning_set)
-    )
-    labels, emitters, values = (
-        dict(baseline.labels),
-        dict(baseline.emitters),
-        dict(baseline.values),
-    )
+    if conditioning_set is None:
+        req_names = _min_conditioning_set(
+            _reduce(graph, baseline.labels, baseline.hubs, baseline.records)
+        )
+        requested = frozenset(_cond_vertex_of(graph, n) for n in req_names)
+    else:
+        requested = _check_vars(graph, conditioning_set)
+
+    labels = dict(baseline.labels)
+    values = dict(baseline.values)
     traces: list[WorldTrace] = []
     omitted: set[Vertex] = set()
     used: set[str] = set()
     count = 0
+
     position = {vertex: i for i, vertex in enumerate(graph.topological_order)}
     depth: dict[Vertex, int] = dict.fromkeys(graph.topological_order, 0)
     for vertex in graph.topological_order:
@@ -477,48 +637,48 @@ def evaluate_conditioned(
         for target in graph.outgoing[vertex]:
             if next_d > depth[target]:
                 depth[target] = next_d
-    ordered_requested = sorted(requested, key=lambda hub_id: (depth[("hub", hub_id)], hub_id))
-    requested_cones = {name: _cone(graph, name) for name in ordered_requested}
+
+    ordered_requested = sorted(requested, key=lambda v: (depth[v], v[0], v[1]))
+    requested_cones = {v: _cone(graph, v) for v in ordered_requested}
     selected_cones = (
         requested_cones
         if max_worlds is None
-        else _choose_subset(requested_cones, baseline.hubs, max_worlds)
+        else _choose_subset(graph, requested_cones, baseline, max_worlds)
     )
-    for hub, cone in requested_cones.items():
-        if hub not in selected_cones:
+    for v, cone in requested_cones.items():
+        if v not in selected_cones:
             omitted.update(cone)
+
     for subgroup, subcones in _components(selected_cones):
         chosen = frozenset(subgroup)
-        used.update(chosen)
+        used.update(v[1] for v in chosen)
         cone = set().union(*subcones.values())
         order = tuple(sorted(cone, key=position.__getitem__))
-        consensus: tuple[dict[str, Label], dict[str, Label], dict[str, Label]] = (
-            {},
-            {},
-            {},
-        )
+        label_cons: dict[str, Label] = {}
+        value_cons: dict[str, Label] = {}
         for i, run in enumerate(engine.sweep(order, chosen, baseline)):
             label_run = run.labels.maps[0]
-            emitter_run = run.emitters.maps[0]
             value_run = run.values.maps[0]
-            for output, source in zip(
-                consensus, (label_run, emitter_run, value_run), strict=True
-            ):
-                _merge(output, source, i == 0)
+            _merge(label_cons, label_run, i == 0)
+            _merge(value_cons, value_run, i == 0)
             if trace:
                 traces.append(
                     WorldTrace(
-                        run.choices, label_run, emitter_run, value_run, run.hubs.maps[0]
+                        run.choices,
+                        run.record_worlds,
+                        label_run,
+                        value_run,
+                        run.hubs.maps[0],
+                        run.records.maps[0],
                     )
                 )
             count += 1
-        labels.update(consensus[0])
-        emitters.update(consensus[1])
-        values.update(consensus[2])
+        labels.update(label_cons)
+        values.update(value_cons)
+
     return _result(
         graph,
         labels,
-        emitters,
         values,
         frozenset(used),
         count,
